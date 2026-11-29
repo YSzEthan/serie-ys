@@ -489,9 +489,9 @@ enum ColumnColors {
 /// `Double`；兩邊共用 `dirs`。
 ///
 /// 顏色歸先寫入的那個，跟 `place` 的 `>=`（後寫的贏）恰好相反，而且是刻意的：
-/// 相撞若畫成看得見的 junction 而不是悄悄丟掉輸家，顏色就不該取決於 `calc.rs`
-/// push edge 的順序。`calc.rs` 真的會在同一個 `pos_x` push 好幾條 `Right`、各帶
-/// 不同的 `associated_line_pos_x`（多 parent 的 commit 每個 parent 一條），所以
+/// 相撞若畫成看得見的 junction 而不是悄悄丟掉輸家，顏色就不該取決於 `lanes.rs`
+/// push edge 的順序。`lanes.rs` 的 `push_corner` 真的會在同一個 `pos_x` push 好幾條
+/// `Right`、各帶不同的 `associated_line_pos_x`（同一側的每個轉角一條），所以
 /// 這是實際會發生的差異，不是理論上的。golden 比對的是字元，跨寬度不變式比對
 /// 的是 glyph，所以只有 `text.rs` 自己的單元測試釘得住這件事。
 #[derive(Debug, Clone, Copy, Default)]
@@ -538,10 +538,8 @@ impl Column {
     ///    不同顏色的線合成一個 `┼` 會抹掉其中一條線的身分 —— 讀者看到的是一條
     ///    線穿過去，實際上是兩條。同色就沒有東西可抹。
     /// 2. **兩條以上的 edge 會消失得毫無痕跡。** 不合併的代價是丟掉一整條線，
-    ///    而不只是丟顏色，更糟。41 個 case 的快照測試剛好沒有這種異色相撞，但
-    ///    `calc.rs` 的 detour 邏輯會產生：它的重疊掃描只涵蓋
-    ///    `(child_pos_y + 1)..pos_y`，漏掉了已經坐在 `pos_y` 這一列本身的
-    ///    edge —— 而 `RightBottom` 正好就落在那裡。
+    ///    而不只是丟顏色，更糟。最初產生這種相撞的舊繞路演算法已經移除；
+    ///    lane 引擎會不會產生它尚未證明，這個條件保留作防禦。
     fn can_merge(&self) -> bool {
         matches!(self.colors, ColumnColors::Uniform(_)) || self.traceless >= 2
     }
@@ -929,7 +927,7 @@ mod tests {
     }
 
     /// 兩條 edge 在 column 1 相撞，兩種 push 順序都測。每個相撞的斷言都對兩種
-    /// 順序都跑一次，所以這裡沒有任何東西會依賴 `calc.rs` 剛好用哪種順序發出
+    /// 順序都跑一次，所以這裡沒有任何東西會依賴 `lanes.rs` 剛好用哪種順序發出
     /// edge。
     fn colliding_edge_orders(
         a: EdgeType,
@@ -985,9 +983,8 @@ mod tests {
     /// `can_merge` 的第二半：兩條若沒合併就會消失得毫無痕跡的 edge，就算顏色
     /// 不同也會被聯集，因為丟掉一整條線比丟掉一個顏色更糟。
     ///
-    /// 41 個 case 的快照測試沒有這種形狀的相撞，但 `calc.rs` 的 detour 邏輯
-    /// 會產生 —— 它的重疊掃描只涵蓋 `(child_pos_y + 1)..pos_y`，漏掉了已經
-    /// 坐在 `pos_y` 這一列的 edge，而 `RightBottom` 正好就落在那裡。
+    /// 最初產生這種相撞的舊繞路演算法已經移除；lane 引擎會不會產生它尚未
+    /// 證明，所以這裡用手寫的 edge 釘住行為。
     #[test]
     fn text_cells_double_unions_multi_coloured_columns_that_would_lose_a_line() {
         let colors = vec![RatatuiColor::Red, RatatuiColor::Green, RatatuiColor::Blue];
@@ -1002,8 +999,8 @@ mod tests {
     /// `Single` 會讀這個 —— `Double` 的每個顏色都是從 winner-takes-all 那一趟
     /// 拿的。
     ///
-    /// `calc.rs` 真的會走到第一種情況：多 parent 的 commit 在同一個 `pos_x`
-    /// 為每個 parent push 一條 `Right`，各自帶著自己 parent 的顏色。
+    /// `lanes.rs` 真的會走到第一種情況：`push_corner` 為同一側的每個轉角在
+    /// 同一個 `pos_x` push 一條 `Right`，各自帶著自己那條 lane 的顏色。
     #[test]
     fn single_width_colour_ties_go_to_the_first_edge() {
         let colors = vec![RatatuiColor::Red, RatatuiColor::Green, RatatuiColor::Blue];
@@ -1131,7 +1128,7 @@ mod tests {
     /// issue #29 要修的 bug 就是這個：`Single` 底下兩條 edge 共用一格，以前
     /// 輸家會直接消失。現在它們的方向會合併。
     ///
-    /// 顏色是贏家的（垂直的排名壓過水平的），而且不論 `calc.rs` push edge 的
+    /// 顏色是贏家的（垂直的排名壓過水平的），而且不論 `lanes.rs` push edge 的
     /// 順序是什麼，都維持是贏家的 —— 為什麼這裡的平手判斷是嚴格大於、不是
     /// `place` 的 `>=`，見 `Column` 上的說明。
     #[test]

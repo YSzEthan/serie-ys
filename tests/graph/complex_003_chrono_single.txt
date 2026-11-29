@@ -1,0 +1,18 @@
+●  Feature b work 3
+│●╮  Merge branch 'topic-3'
+││●  Finish topic 3
+│││●  Feature a work 3
+││●│  Start topic 3
+│●┴┼╮  Merge branch 'topic-2'
+││ │●  Finish topic 2
+││ ●│  Feature a work 2
+││ │●  Start topic 2
+●│ ││  Feature b work 1
+│●┬┼╯  Merge branch 'topic-1'
+││●│  Finish topic 1
+│││●  Feature a work 1
+││●│  Start topic 1
+│●╯│  Update main
+●│ │  Start feature-b
+││ ●  Start feature-a
+●┴─╯  Initial commit
