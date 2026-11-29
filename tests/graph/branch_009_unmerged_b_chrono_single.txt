@@ -1,0 +1,10 @@
+●╮  Merge branch 'c'
+●┼╮  Merge branch 'a'
+│●│  Continue c
+││●  Continue a
+│││●  Continue b
+●│││  Update main
+│●││  Start c
+│││●  Start b
+││●│  Start a
+●┴┴╯  Initial commit

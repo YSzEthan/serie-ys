@@ -1,0 +1,6 @@
+●  Feature b work 3
+●  Feature b work 1
+●  Start feature-b
+│●╮  Merge branch 'topic-3'
+││●  Finish topic 3
+││●  Start topic 3
