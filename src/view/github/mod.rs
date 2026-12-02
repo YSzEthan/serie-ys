@@ -933,12 +933,12 @@ impl<'a> GitHubView<'a> {
         after: Option<String>,
         page: GhTimelinePage,
     ) {
-        // CI／commit block 畫在 Body 之前、緊接 header（見 `timeline::leading`），
-        // 它們的行數一變（首次載入長出來、載入更多插進新 commit、刷新時 CI
-        // 狀態改變），Body 以下的內容就整段位移。CI 與 commit 各自的高度可能
-        // 變多也可能變少（force-push 後新 head 還沒有 check），所以分開量、
-        // 分段對映（見 `timeline::remap`）：頂端在 CI 區塊內、commit 區塊長高
-        // 時，commit 的內容也被推下去，同樣要補。首次載入也要補：使用者可能
+        // CI／review／commit block 畫在 Body 之前、緊接 header（見
+        // `timeline::leading`），它們的行數一變（首次載入長出來、載入更多插進新
+        // commit、刷新時 CI 狀態或 review 摘要改變），Body 以下的內容就整段位移。
+        // 各 block 的高度可能變多也可能變少（force-push 後新 head 還沒有
+        // check），所以分開量、分段對映（見 `timeline::remap`）：頂端在前一個
+        // 區塊內、後一個區塊長高時，後一個的內容也被推下去，同樣要補。首次載入也要補：使用者可能
         // 在 timeline 回來前就已經往下讀 Body，這時 `leading_heights` 全零，
         // 整段平移新增的高度。頂端在 header 內時上面的內容沒動，不補。超出
         // 底端的情況交給 `render_preview` 的 clamp。冷快取（還沒 render 過）
@@ -957,6 +957,7 @@ impl<'a> GitHubView<'a> {
         if after.is_none() {
             entry.items.clear();
             entry.ci_checks = page.ci_checks;
+            entry.review_summary = page.review_summary;
         }
         entry.items.extend(page.items);
         entry.next_cursor = page.next_cursor;
@@ -1639,7 +1640,7 @@ mod tests {
     use crate::event::UserEventWithCount;
     use crate::github::{
         DiffStat, GhAuthor, GhCommit, GhReviewComment, GhReviewCommentConn, GhStatusCheckRollup,
-        GhTimelineItem, Mergeable,
+        GhTimelineItem, Mergeable, ReviewSummary,
     };
 
     use super::preview::build_preview_content;
@@ -1879,6 +1880,7 @@ mod tests {
             next_cursor,
             mergeable: None,
             ci_checks: Vec::new(),
+            review_summary: ReviewSummary::default(),
         }
     }
 
@@ -1925,6 +1927,40 @@ mod tests {
         let screen = render_to_string(&mut view);
         assert!(screen.contains("▸ 2 個 check ▮▮"), "got:\n{screen}");
         assert!(!screen.contains("✗ lint"), "got:\n{screen}");
+    }
+
+    /// review 摘要只在首頁採用，且不隨 `z` 收合；沒有 thread 就不畫。
+    #[test]
+    fn review_summary_renders_and_survives_the_commit_toggle() {
+        let mut view = view_with_body("body".to_string());
+        view.append_timeline_items(
+            1,
+            GhItemKind::PullRequest,
+            None,
+            GhTimelinePage {
+                review_summary: ReviewSummary {
+                    threads: 2,
+                    answered: 1,
+                },
+                ..timeline_page(vec![timeline_commit("aaaaaaa", "SUCCESS")], None)
+            },
+        );
+        let screen = render_to_string(&mut view);
+        assert!(screen.contains("review：2 / done：1"), "got:\n{screen}");
+
+        view.toggle_commit_log();
+        let screen = render_to_string(&mut view);
+        assert!(screen.contains("review：2 / done：1"), "got:\n{screen}");
+
+        // 載入更多的頁面帶 `{0, 0}`，不能把首頁的摘要清掉
+        view.append_timeline_items(
+            1,
+            GhItemKind::PullRequest,
+            Some("cursor".to_string()),
+            timeline_page(Vec::new(), None),
+        );
+        let screen = render_to_string(&mut view);
+        assert!(screen.contains("review：2 / done：1"), "got:\n{screen}");
     }
 
     /// 先 render 一次讓 preview cache 暖起來，回傳 leading 起點（header 之後、
