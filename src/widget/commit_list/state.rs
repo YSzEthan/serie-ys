@@ -674,7 +674,7 @@ impl<'a> CommitListState<'a> {
     /// `parent_commit_hashes`（不限 first-parent）的可視列。用「任一
     /// parent」而非「只認 first-parent」是刻意的：merge commit 對
     /// second-parent 那條線在主 graph 上也真的畫出來（見
-    /// `graph::calc::calc_edges` 的 merge detour），只認 first-parent 會漏掉
+    /// `graph::lanes` 模組文件第 4 條），只認 first-parent 會漏掉
     /// 游標正上方、畫面上看得到線的 merge commit。剛好一個可視 child 才跳；
     /// 找到兩個以上代表目前 commit 是分支點，沒有依據替使用者猜要去哪一
     /// 條，交給 `Ambiguous` 的候選清單讓呼叫端開 picker 問使用者。不追求跟

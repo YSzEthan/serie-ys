@@ -8,7 +8,7 @@ use rust_i18n::t;
 
 use crate::{
     color::{MUTED_FG, TEXT_COLOR},
-    github::{CheckState, DiffStat, GhCheck, GhTimelineItem, Mergeable},
+    github::{CheckState, DiffStat, GhCheck, GhTimelineItem, Mergeable, ReviewSummary},
 };
 
 use super::{render::SWATCH, Section};
@@ -39,6 +39,8 @@ pub(super) struct TimelineEntry {
     /// PR head commit 的 check 清單，`head_ci_checks` 已去重排序。只有首頁
     /// （首次載入與刷新）會覆寫；載入更多的頁面不查 CI，不會動它。
     pub(super) ci_checks: Vec<GhCheck>,
+    /// review 回應摘要，與 `ci_checks` 同一個約定：只有首頁會覆寫。
+    pub(super) review_summary: ReviewSummary,
     /// 每次有新一頁資料落地（不管是首頁替換還是續接）就 +1。`PreviewKey`
     /// 靠這個欄位偵測「commit 數／mergeable 都沒變，但內容變了」——CI 狀態
     /// 從 PENDING 換成 SUCCESS 正是這種情況，其他既有欄位偵測不到。
@@ -231,26 +233,47 @@ fn ci_block(entry: &TimelineEntry, expand_commits: bool) -> Option<TimelineBlock
     })
 }
 
-/// 畫在 Body 之前、緊接 header 的兩個 block，依畫面順序（CI、commit）。
+/// review 回應摘要，永遠只有一行、不隨 `z` 收合。沒有 review thread 就沒有 block。
+fn review_block(entry: &TimelineEntry) -> Option<TimelineBlock<'_>> {
+    let ReviewSummary { threads, answered } = entry.review_summary;
+    if threads == 0 {
+        return None;
+    }
+    // 全部回完用綠色，還有沒回的用一般文字色（同 CI 的 pending）。
+    let color = if answered == threads {
+        Color::Green
+    } else {
+        TEXT_COLOR
+    };
+    let text = t!("github.timeline.review_summary", x = threads, y = answered);
+    Some(TimelineBlock {
+        section: Section::Review,
+        items: vec![TimelineItem::notice(text, color)],
+    })
+}
+
+/// 畫在 Body 之前、緊接 header 的三個 block，依畫面順序（CI、review、commit）。
+/// review 摘要放在 commit 之上：commit 展開後可能很長，摘要才看得到。
 /// 畫面順序只在這裡寫一次：渲染、高度、`remap` 都由這個陣列推導。
-/// 非 `Loaded` 時畫面上是提示訊息，沒有這兩個 block。
+/// 非 `Loaded` 時畫面上是提示訊息，沒有這些 block。
 pub(super) fn leading(
     entry: &TimelineEntry,
     expand_commits: bool,
 ) -> [Option<TimelineBlock<'_>>; LEADING_BLOCKS] {
     if entry.state != TimelineLoad::Loaded {
-        return [None, None];
+        return [const { None }; LEADING_BLOCKS];
     }
     [
         ci_block(entry, expand_commits),
+        review_block(entry),
         commit_block(entry, expand_commits),
     ]
 }
 
-pub(super) const LEADING_BLOCKS: usize = 2;
+pub(super) const LEADING_BLOCKS: usize = 3;
 
 /// `leading` 各 block 佔的視覺行數。每個 block 是 1 條分隔線加上每個 item
-/// 各一行（收合時 item 只有一個摘要），前提是這兩種 block 的每個 item 都只
+/// 各一行（收合時 item 只有一個摘要），前提是這幾種 block 的每個 item 都只
 /// 渲染一行（有測試固定）。
 pub(super) type LeadingHeights = [usize; LEADING_BLOCKS];
 
@@ -768,6 +791,11 @@ mod tests {
         }
     }
 
+    fn with_review(mut entry: TimelineEntry, threads: usize, answered: usize) -> TimelineEntry {
+        entry.review_summary = ReviewSummary { threads, answered };
+        entry
+    }
+
     fn commit_item() -> GhTimelineItem {
         GhTimelineItem::PullRequestCommit {
             commit: crate::github::GhCommit {
@@ -798,16 +826,36 @@ mod tests {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// 畫面順序只寫在 `leading` 一處：CI 在前、commit 在後。
+    /// 畫面順序只寫在 `leading` 一處：CI、review 摘要、commit。
     #[test]
-    fn leading_blocks_are_ci_then_commit() {
-        let entry = loaded_entry(vec![commit_item()], three_checks());
+    fn leading_blocks_are_ci_then_review_then_commit() {
+        let entry = with_review(loaded_entry(vec![commit_item()], three_checks()), 2, 1);
         let sections: Vec<_> = leading(&entry, true)
             .into_iter()
             .flatten()
             .map(|b| b.section)
             .collect();
-        assert_eq!(sections, [Section::Ci, Section::Commit]);
+        assert_eq!(sections, [Section::Ci, Section::Review, Section::Commit]);
+    }
+
+    /// 摘要一行，不隨 `z` 收合；全部回完是綠色，否則一般文字色；沒有 thread 就沒有 block。
+    #[test]
+    fn review_block_is_one_line_regardless_of_collapse() {
+        for (threads, answered, color) in [(3, 1, TEXT_COLOR), (2, 2, Color::Green)] {
+            let entry = with_review(loaded_entry(Vec::new(), Vec::new()), threads, answered);
+            for expand in [true, false] {
+                let [_, review, _] = leading(&entry, expand);
+                let lines = render_block(review.expect("has threads"), 40);
+                assert_eq!(lines.len(), 1);
+                assert_eq!(
+                    text(&lines[0]),
+                    format!("review：{threads} / done：{answered}")
+                );
+                assert_eq!(lines[0].style.fg, Some(color));
+            }
+        }
+        let none = loaded_entry(Vec::new(), Vec::new());
+        assert!(leading(&none, true)[1].is_none());
     }
 
     /// commit 與 CI 已搬到 header 區，不再出現在 timeline 的 block 清單裡。
@@ -822,7 +870,7 @@ mod tests {
     #[test]
     fn expanded_ci_block_is_one_line_per_check() {
         let entry = loaded_entry(vec![commit_item()], three_checks());
-        let [ci, _] = leading(&entry, true);
+        let [ci, _, _] = leading(&entry, true);
 
         let lines = render_block(ci.expect("has checks"), 40);
         let rendered: Vec<_> = lines.iter().map(text).collect();
@@ -837,7 +885,7 @@ mod tests {
     #[test]
     fn collapsed_ci_block_is_one_line_with_colored_swatches() {
         let entry = loaded_entry(vec![commit_item()], three_checks());
-        let [ci, _] = leading(&entry, false);
+        let [ci, _, _] = leading(&entry, false);
         let lines = render_block(ci.expect("has checks"), 40);
         assert_eq!(lines.len(), 1);
         assert_eq!(text(&lines[0]), "▸ 3 個 check ▮▮▮");
@@ -852,7 +900,7 @@ mod tests {
     #[test]
     fn collapsed_ci_swatches_truncate_to_width_keeping_failures() {
         let entry = loaded_entry(Vec::new(), three_checks());
-        let [ci, _] = leading(&entry, false);
+        let [ci, _, _] = leading(&entry, false);
         let width = console::measure_text_width("▸ 3 個 check ") + 1;
         let lines = render_block(ci.expect("has checks"), width);
         assert_eq!(lines.len(), 1);
@@ -867,7 +915,7 @@ mod tests {
             Vec::new(),
             vec![gh_check(&"x".repeat(100), CheckState::Passed)],
         );
-        let [ci, _] = leading(&entry, true);
+        let [ci, _, _] = leading(&entry, true);
         let lines = render_block(ci.expect("has checks"), 20);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].width() <= 20);
@@ -876,7 +924,7 @@ mod tests {
     #[test]
     fn no_ci_block_without_checks() {
         let entry = loaded_entry(vec![commit_item()], Vec::new());
-        let [ci, commit] = leading(&entry, true);
+        let [ci, _, commit] = leading(&entry, true);
         assert!(ci.is_none());
         assert!(commit.is_some());
     }
@@ -886,36 +934,43 @@ mod tests {
         let entry = TimelineEntry {
             ci_checks: three_checks(),
             items: vec![commit_item()],
+            review_summary: ReviewSummary {
+                threads: 1,
+                answered: 0,
+            },
             ..Default::default()
         };
-        let [ci, commit] = leading(&entry, true);
-        assert!(ci.is_none() && commit.is_none());
+        assert!(leading(&entry, true).iter().all(Option::is_none));
     }
 
     #[test]
-    fn leading_heights_counts_ci_and_commit_blocks_separately() {
-        let entry = loaded_entry(vec![commit_item()], three_checks());
-        // 展開：CI（分隔線 + 3）、commit（分隔線 + 1）
-        assert_eq!(leading_heights(&entry, true), [4, 2]);
-        // 收合：兩個 block 各是分隔線 + 一行摘要
-        assert_eq!(leading_heights(&entry, false), [2, 2]);
+    fn leading_heights_counts_ci_review_and_commit_blocks_separately() {
+        let entry = with_review(loaded_entry(vec![commit_item()], three_checks()), 2, 1);
+        // 展開：CI（分隔線 + 3）、review（分隔線 + 1）、commit（分隔線 + 1）
+        assert_eq!(leading_heights(&entry, true), [4, 2, 2]);
+        // 收合：CI 與 commit 各是分隔線 + 一行摘要，review 不變
+        assert_eq!(leading_heights(&entry, false), [2, 2, 2]);
 
         let no_ci = loaded_entry(vec![commit_item()], Vec::new());
-        assert_eq!(leading_heights(&no_ci, true), [0, 2]);
-        assert_eq!(leading_heights(&no_ci, false), [0, 2]);
+        assert_eq!(leading_heights(&no_ci, true), [0, 0, 2]);
+        assert_eq!(leading_heights(&no_ci, false), [0, 0, 2]);
 
         let no_commit = loaded_entry(Vec::new(), three_checks());
-        assert_eq!(leading_heights(&no_commit, true), [4, 0]);
+        assert_eq!(leading_heights(&no_commit, true), [4, 0, 0]);
 
-        // 還沒載入完：畫面上只有「loading」提示，不算 CI／commit
-        assert_eq!(leading_heights(&TimelineEntry::default(), true), [0, 0]);
+        // 還沒載入完：畫面上只有「loading」提示，不算任何 block
+        assert_eq!(leading_heights(&TimelineEntry::default(), true), [0, 0, 0]);
     }
 
     /// 高度與實際渲染出的行數（分隔線不在這裡畫，所以加 1）必須一致，
     /// 版面規則才真的只有 `leading` 一個來源。
     #[test]
     fn leading_heights_match_the_rendered_blocks() {
-        let entry = loaded_entry(vec![commit_item(), commit_item()], three_checks());
+        let entry = with_review(
+            loaded_entry(vec![commit_item(), commit_item()], three_checks()),
+            2,
+            1,
+        );
         for expand in [true, false] {
             let rendered =
                 leading(&entry, expand).map(|b| b.map_or(0, |b| 1 + render_block(b, 40).len()));
@@ -923,58 +978,70 @@ mod tests {
         }
     }
 
-    /// 三段（CI、commit、其後）各取邊界：區段第一行、最後一行、剛越過去的一行。
+    /// 各段（CI、review、commit、其後）取邊界：區段第一行、最後一行、剛越過去的一行。
     #[test]
-    fn remap_keeps_the_top_content_in_place_across_all_three_segments() {
-        // commit 2→4 行，CI 3 行不變
-        let (old, new) = ([3, 2], [3, 4]);
+    fn remap_keeps_the_top_content_in_place_across_all_segments() {
+        // commit 2→4 行，CI 3 行不變，沒有 review
+        let (old, new) = ([3, 0, 2], [3, 0, 4]);
         // CI 區塊內：上面的內容沒動
         assert_eq!(remap(old, new, 0), 0);
         assert_eq!(remap(old, new, 2), 2);
         // commit 區塊內：CI 沒變，起點沒動
         assert_eq!(remap(old, new, 3), 3);
         assert_eq!(remap(old, new, 4), 4);
-        // 兩區塊之下（Body 以下）：跟著總和位移
+        // 所有區塊之下（Body 以下）：跟著總和位移
         assert_eq!(remap(old, new, 5), 7);
         assert_eq!(remap(old, new, 9), 11);
 
         // CI 3→5 行：commit 區塊與其下整段被往下推
-        let (old, new) = ([3, 2], [5, 2]);
+        let (old, new) = ([3, 0, 2], [5, 0, 2]);
         assert_eq!(remap(old, new, 2), 2);
         assert_eq!(remap(old, new, 3), 5);
         assert_eq!(remap(old, new, 5), 7);
+
+        // review 摘要 0→2 行（首次出現）：頂端在 commit 內，整段被往下推 2 行
+        let (old, new) = ([3, 0, 2], [3, 2, 2]);
+        assert_eq!(remap(old, new, 2), 2);
+        assert_eq!(remap(old, new, 3), 5);
+        assert_eq!(remap(old, new, 6), 8);
     }
 
     #[test]
     fn remap_clamps_when_a_segment_shrinks_above_the_top() {
         // CI 3→0 行（force-push 後新 head 沒有 check）：頂端原本是 commit 的
         // 第一行，現在 commit 區塊從 0 開始
-        assert_eq!(remap([3, 2], [0, 2], 3), 0);
+        assert_eq!(remap([3, 0, 2], [0, 0, 2], 3), 0);
         // 頂端在 CI 最後一行，CI 縮成 2 行：夾在 CI 區塊末端，也就是 commit 的起點
-        assert_eq!(remap([3, 2], [2, 2], 2), 2);
+        assert_eq!(remap([3, 0, 2], [2, 0, 2], 2), 2);
         // commit 4→2 行（重抓截回第一頁），頂端在 commit 內第 3 行：夾在
         // commit 區塊末端，也就是 Body 分隔線
-        assert_eq!(remap([3, 4], [3, 2], 6), 5);
+        assert_eq!(remap([3, 0, 4], [3, 0, 2], 6), 5);
         // CI 消失，頂端原本在 CI 內
-        assert_eq!(remap([3, 2], [0, 2], 1), 0);
+        assert_eq!(remap([3, 0, 2], [0, 0, 2], 1), 0);
+        // review 摘要消失，頂端原本在摘要內：落在摘要起點
+        assert_eq!(remap([3, 2, 2], [3, 0, 2], 4), 3);
     }
 
     #[test]
     fn remap_handles_missing_leading_blocks() {
         // 一開始什麼都沒有（rel 一定落在最後一段）：整段位移新增的高度。
         // 首次載入就是這個情境，使用者可能已經往下讀 Body。
-        assert_eq!(remap([0, 0], [4, 2], 0), 6);
-        assert_eq!(remap([0, 0], [4, 2], 5), 11);
+        assert_eq!(remap([0, 0, 0], [4, 2, 2], 0), 8);
+        assert_eq!(remap([0, 0, 0], [4, 2, 2], 5), 13);
         // 全部消失：往回位移
-        assert_eq!(remap([4, 2], [0, 0], 8), 2);
-        // CI 是 0 行時，rel = 0 就是 commit 的第一行
-        assert_eq!(remap([0, 3], [2, 3], 0), 2);
+        assert_eq!(remap([4, 2, 2], [0, 0, 0], 10), 2);
+        // CI 與 review 是 0 行時，rel = 0 就是 commit 的第一行
+        assert_eq!(remap([0, 0, 3], [2, 0, 3], 0), 2);
     }
 
     /// `leading_heights` 以「每個 item 一行」為前提，這裡固定住它。
     #[test]
-    fn every_commit_and_ci_item_renders_exactly_one_line() {
-        let entry = loaded_entry(vec![commit_item(), commit_item()], three_checks());
+    fn every_leading_item_renders_exactly_one_line() {
+        let entry = with_review(
+            loaded_entry(vec![commit_item(), commit_item()], three_checks()),
+            2,
+            1,
+        );
         for expand in [true, false] {
             for block in leading(&entry, expand).into_iter().flatten() {
                 let n = block.items.len();

@@ -1,0 +1,18 @@
+●╮  Merge branch 'feature'
+│●  After sync 3
+├●  Merge branch 'master' into feature
+●┼╮  Merge branch 'topic-3'
+│●│  Feature work 3
+││●  Topic 3
+│●│  After sync 2
+│●┤  Merge branch 'master' into feature
+●┼┴╮  Merge branch 'topic-2'
+│● │  Feature work 2
+││ ●  Topic 2
+│● │  After sync 1
+│●─┤  Merge branch 'master' into feature
+●┼┬╯  Merge branch 'topic-1'
+│●│  Feature work 1
+││●  Topic 1
+│●│  Start feature
+●┴╯  Initial commit

@@ -46,7 +46,7 @@ known-answer 檢查存在的理由：一旦 Python 版本升級讓這兩個函�
 
 結尾在 `refs/remotes/origin/main` 上放一個從 `main^1`（不是 main 的 tip）
 分岔出來的 commit，模擬「fetch 之後 origin/main 領先本地一個 commit」。
-放在 `main^1` 而不是 tip 上，是因為 `calc_commit_positions` 的保留欄規則
+放在 `main^1` 而不是 tip 上，是因為 `graph::lanes`（模組文件第 1 條）的保留欄規則
 只在「HEAD 的 first-parent 後代」時才會把它跟 HEAD 疊在同一欄——接在
 `main^1` 上可見集合就是完整的 999,956 個舊 commit，filtered graph 因此會
 跟 full graph 逐 edge 相同，是比 ±10% 更精確的比對基準（見 CONTRIBUTING.md

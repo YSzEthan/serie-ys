@@ -511,6 +511,72 @@ fn branch_008() -> TestResult {
 }
 
 #[test]
+fn branch_009_abc() -> TestResult {
+    branch_009(
+        ["branch_009_abc_chrono", "branch_009_abc_topo"],
+        &["a", "b", "c"],
+    )
+}
+
+#[test]
+fn branch_009_unmerged_b() -> TestResult {
+    branch_009(
+        ["branch_009_unmerged_b_chrono", "branch_009_unmerged_b_topo"],
+        &["a", "c"],
+    )
+}
+
+/// upstream branch_009：交錯進行的 feature 依序 merge，或留一條不 merge。
+fn branch_009(names: [&'static str; 2], merge_order: &[&str]) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+    let mut date = date(2024, 1, 1);
+    let mut next_date = || {
+        let result = date.to_string();
+        date = date.checked_add(1.day()).unwrap();
+        result
+    };
+
+    git.init();
+    git.commit("Initial commit", &next_date());
+
+    for branch in ["a", "b", "c"] {
+        git.checkout("master");
+        git.checkout_b(branch);
+        git.commit(&format!("Start {branch}"), &next_date());
+    }
+
+    git.checkout("master");
+    git.commit("Update main", &next_date());
+
+    for branch in ["b", "a", "c"] {
+        git.checkout(branch);
+        git.commit(&format!("Continue {branch}"), &next_date());
+    }
+
+    git.checkout("master");
+    for branch in merge_order {
+        git.merge(&[branch], &next_date());
+    }
+
+    git.log();
+
+    let [chrono, topo] = names;
+    let options = &[
+        GenerateGraphOption::new(chrono, git::SortCommit::Chronological),
+        GenerateGraphOption::new(topo, git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, chrono.trim_end_matches("_chrono"));
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+#[test]
 fn merge_001() -> TestResult {
     let dir = tempfile::tempdir()?;
     let repo_path = dir.path();
@@ -991,6 +1057,73 @@ fn merge_009() -> TestResult {
 }
 
 #[test]
+fn merge_010_open() -> TestResult {
+    merge_010(["merge_010_open_chrono", "merge_010_open_topo"], false)
+}
+
+#[test]
+fn merge_010_merged() -> TestResult {
+    merge_010(["merge_010_merged_chrono", "merge_010_merged_topo"], true)
+}
+
+/// upstream merge_011（不是 upstream merge_010）：一條 feature 在其他 PR 落地後
+/// 反覆 sync main，最後可選擇 merge 回去。
+fn merge_010(names: [&'static str; 2], merge_feature: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+    let mut date = date(2024, 1, 1);
+    let mut next_date = || {
+        let result = date.to_string();
+        date = date.checked_add(1.day()).unwrap();
+        result
+    };
+
+    git.init();
+    git.commit("Initial commit", &next_date());
+    git.checkout_b("feature");
+    git.commit("Start feature", &next_date());
+
+    for round in 1..=3 {
+        let topic = format!("topic-{round}");
+        git.checkout("master");
+        git.checkout_b(&topic);
+        git.commit(&format!("Topic {round}"), &next_date());
+
+        git.checkout("feature");
+        git.commit(&format!("Feature work {round}"), &next_date());
+
+        git.checkout("master");
+        git.merge(&[&topic], &next_date());
+        git.branch_d(&topic);
+
+        git.checkout("feature");
+        git.merge(&["master"], &next_date());
+        git.commit(&format!("After sync {round}"), &next_date());
+    }
+
+    if merge_feature {
+        git.checkout("master");
+        git.merge(&["feature"], &next_date());
+    }
+
+    git.log();
+
+    let [chrono, topo] = names;
+    let options = &[
+        GenerateGraphOption::new(chrono, git::SortCommit::Chronological),
+        GenerateGraphOption::new(topo, git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, chrono.trim_end_matches("_chrono"));
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+#[test]
 fn stash_001() -> TestResult {
     // 測試案例：有多個 stash，最近一筆 commit 是普通 commit
     let dir = tempfile::tempdir()?;
@@ -1433,11 +1566,95 @@ fn complex_002() -> TestResult {
     Ok(())
 }
 
-/// 測試 `calc_commit_positions` 的 HEAD 欄位保留分支（`reserve_head_col`）。
-/// 這需要一個專門設計的 repo：上面既有的 19 個 repo 全都以 HEAD *就是*
+#[test]
+fn complex_003() -> TestResult {
+    // upstream complex_004：短命的 PR 在兩條持續中的 feature branch 之間重用欄位
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+    let mut date = date(2024, 1, 1);
+    let mut next_date = || {
+        let result = date.to_string();
+        date = date.checked_add(1.day()).unwrap();
+        result
+    };
+
+    git.init();
+    git.commit("Initial commit", &next_date());
+
+    for branch in ["feature-a", "feature-b"] {
+        git.checkout("master");
+        git.checkout_b(branch);
+        git.commit(&format!("Start {branch}"), &next_date());
+    }
+
+    git.checkout("master");
+    git.commit("Update main", &next_date());
+
+    for round in 1..=3 {
+        let topic = format!("topic-{round}");
+        git.checkout("master");
+        git.checkout_b(&topic);
+        git.commit(&format!("Start topic {round}"), &next_date());
+
+        git.checkout("feature-a");
+        git.commit(&format!("Feature a work {round}"), &next_date());
+
+        git.checkout(&topic);
+        git.commit(&format!("Finish topic {round}"), &next_date());
+        git.checkout("master");
+        git.merge(&[&topic], &next_date());
+        git.branch_d(&topic);
+
+        // feature b 停一輪，等更多工作落地後再繼續
+        if round != 2 {
+            git.checkout("feature-b");
+            git.commit(&format!("Feature b work {round}"), &next_date());
+        }
+    }
+
+    git.log();
+
+    // max_count 版本切在不同列上的 merge parent 與仍在進行的 feature 線
+    let options = &[
+        GenerateGraphOption::new("complex_003_chrono", git::SortCommit::Chronological),
+        GenerateGraphOption::new(
+            "complex_003_chrono_max_count_2",
+            git::SortCommit::Chronological,
+        )
+        .with_max_count(2),
+        GenerateGraphOption::new(
+            "complex_003_chrono_max_count_3",
+            git::SortCommit::Chronological,
+        )
+        .with_max_count(3),
+        GenerateGraphOption::new(
+            "complex_003_chrono_max_count_6",
+            git::SortCommit::Chronological,
+        )
+        .with_max_count(6),
+        GenerateGraphOption::new("complex_003_topo", git::SortCommit::Topological),
+        GenerateGraphOption::new("complex_003_topo_max_count_2", git::SortCommit::Topological)
+            .with_max_count(2),
+        GenerateGraphOption::new("complex_003_topo_max_count_3", git::SortCommit::Topological)
+            .with_max_count(3),
+        GenerateGraphOption::new("complex_003_topo_max_count_6", git::SortCommit::Topological)
+            .with_max_count(6),
+    ];
+
+    copy_git_dir(repo_path, "complex_003");
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+/// 測試 lane 引擎的 HEAD 欄位保留分支（`reserve_head_col`）。
+/// 這需要一個專門設計的 repo：上面既有的 repo 全都以 HEAD *就是*
 /// 最新 commit 收尾，這會讓保留欄無論如何都收斂回第 0 欄（見
-/// calc.rs——`head_col_pending` 在 HEAD 那一列處理完的當下就會被清掉，
-/// 所以如果 HEAD 的 `pos_y == 0`，就沒有東西需要保留了）。這個 repo
+/// `graph::lanes` 模組文件第 1 條——col 0 只在 HEAD 落地之前是禁區，
+/// 所以如果 HEAD 在最上面一列，就沒有東西需要保留了）。這個 repo
 /// 則是刻意讓 HEAD 停在一個沒有子節點、且*不是*最新 commit 的分支
 /// 尖端，並帶有具名 ref（`head_has_named_ref` 必須為 true），讓保留
 /// 機制真正啟動。
@@ -2553,7 +2770,7 @@ fn create_output_dirs(path: &str) {
 }
 
 /// 把測試用的 repo 複製到 `OUTPUT_DIR`，供人工檢查失敗的 graph 測試。
-/// 預設不複製（34 個 repo 約 8MB）；設 `SERIE_TEST_DUMP_GRAPH_REPOS` 才執行。
+/// 預設不複製（所有 repo 加起來有數 MB）；設 `SERIE_TEST_DUMP_GRAPH_REPOS` 才執行。
 fn copy_git_dir(path: &Path, name: &str) {
     if std::env::var_os("SERIE_TEST_DUMP_GRAPH_REPOS").is_none() {
         return;
@@ -2590,8 +2807,8 @@ fn copy_dir(src: &Path, dst: &Path) {
 /// 的不變性檢查變成套套邏輯（對照表寫錯跟 dispatch 寫錯可能剛好互相
 /// 抵消，還是會測試通過）。
 ///
-/// 可以放心整段字串替換：全部 41 份 golden snapshot 裡的每個 subject
-/// （125 個不重複的 subject）都已驗證是純 ASCII，而這裡的每個來源
+/// 可以放心整段字串替換：所有 golden snapshot 裡的每個 subject
+/// 都是純 ASCII，而這裡的每個來源
 /// 字元都是非 ASCII，所以這個替換絕不會誤傷 subject。如果未來的
 /// fixture 新增了一個 subject 剛好含有這些字元之一，這個替換就會悄悄
 /// 把它弄壞——真的發生的話，要重新驗證「subject 全是 ASCII」這個前提
