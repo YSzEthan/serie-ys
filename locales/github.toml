@@ -328,6 +328,10 @@ en-US = "▸ %{n} commits"
 zh-TW = "▸ %{n} 個 check "
 en-US = "▸ %{n} checks "
 
+[github.timeline.review_summary]
+zh-TW = "review：%{x} / done：%{y}"
+en-US = "review: %{x} / done: %{y}"
+
 [github.timeline.outdated]
 zh-TW = "  （已過時）"
 en-US = "  (outdated)"

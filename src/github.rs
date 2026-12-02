@@ -721,6 +721,18 @@ pub struct GhTimelinePage {
     /// 載入更多的頁面與 Issue 一律是空的，呼叫端只該在首頁採用，不然會把
     /// 既有清單清掉。首頁為空代表尚無 CI（例如 force-push 後的新 head）。
     pub ci_checks: Vec<GhCheck>,
+    /// review 回應摘要，每頁都算（Issue 與沒有 thread 的 PR 是 `{0, 0}`），
+    /// 與 `ci_checks` 同一個約定：呼叫端只在首頁採用。
+    pub review_summary: ReviewSummary,
+}
+
+/// PR preview 的「review：X / done：Y」。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewSummary {
+    /// review thread 數（不含 PR 作者自己開的、與尚未送出的）。
+    pub threads: usize,
+    /// 其中 PR 作者回覆過的 thread 數。
+    pub answered: usize,
 }
 
 /// 每頁 contexts 筆數（connection 上限 100），首頁與續頁共用。
@@ -733,14 +745,15 @@ const MAX_EXTRA_PAGES: usize = 10;
 /// 每頁 review thread 筆數（connection 上限 100），首頁與續頁共用。
 const THREADS_PAGE_SIZE: usize = 100;
 
-/// review thread 要取的欄位，首頁與續頁查詢共用，不會漂移。只取 comment id：
-/// `PullRequestReviewComment` 沒有 resolved 欄位，只能靠 thread 反查。
+/// review thread 要取的欄位，首頁與續頁查詢共用，不會漂移。取 comment id：
+/// `PullRequestReviewComment` 沒有 resolved 欄位，只能靠 thread 反查；再取
+/// `state` 與作者，算 review 回應摘要（見 `review_summary`）。
 ///
 /// thread 內的留言取前 100 則，單一 thread 超過這個數量時，多出來的留言會被
 /// 當成未 resolved（實測最長的 thread 只有 6 則）。`totalCount` 則是 thread
 /// 的總留言數，回覆數 = `totalCount - 1`。
 const REVIEW_THREADS_SELECTION: &str = r#"pageInfo { hasNextPage endCursor }
-    nodes { isResolved comments(first:100) { totalCount nodes { id } } }"#;
+    nodes { isResolved comments(first:100) { totalCount nodes { id state author { login } } } }"#;
 
 /// 每筆 context 要取的欄位，首頁與續頁查詢共用，不會漂移。
 const CHECK_CONTEXT_NODES: &str = r#"__typename
@@ -819,7 +832,7 @@ fn build_timeline_query(kind: GhItemKind, first_page: bool) -> String {
             // 本身沒有這個欄位，只在 `PullRequestReviewThread` 上。跟 timelineItems
             // 平行查詢，回應裡靠 comment id 對應回去（見 parse_timeline_graphql）。
             format!(
-                r#"mergeable
+                r#"mergeable author {{ login }}
                     reviewThreads(first:{THREADS_PAGE_SIZE}) {{ {REVIEW_THREADS_SELECTION} }}
                     {ci}"#,
                 ci = if first_page {
@@ -933,7 +946,8 @@ fn parse_timeline_graphql(
     // reviewThreads 這條平行查詢的存在。
     let mut items = conn.nodes;
     drop_replies(&mut items);
-    let threads = collect_review_threads(container.review_threads, &items, &mut fetch_more)?;
+    let threads = collect_review_threads(container.review_threads, &mut fetch_more)?;
+    let review_summary = review_summary(&threads, container.author.as_ref().map(|a| &*a.login));
     let info = thread_info(&threads);
     for item in &mut items {
         if let GhTimelineItem::PullRequestReview { comments, .. } = item {
@@ -951,7 +965,30 @@ fn parse_timeline_graphql(
         next_cursor,
         mergeable: container.mergeable.as_deref().and_then(Mergeable::from_api),
         ci_checks,
+        review_summary,
     })
+}
+
+/// 每個 thread 的首則是原留言。排除 PENDING（使用者自己還沒送出的草稿，view
+/// 也不顯示）與 PR 作者自己開的 thread；剩下的 thread 只要首則之後有 PR 作者
+/// 的留言就算已回應。PR 作者是 ghost（`None`）時沒有人能算作者：比對一律
+/// 走 `is_some_and`，避免 `None == None` 把兩個 ghost 當成同一個人。
+fn review_summary(threads: &[GqlReviewThread], pr_author: Option<&str>) -> ReviewSummary {
+    let by_author = |c: &GqlReviewThreadCommentId| {
+        pr_author.is_some_and(|a| c.author.as_ref().is_some_and(|l| l.login == a))
+    };
+    let mut summary = ReviewSummary::default();
+    for t in threads {
+        let Some((first, replies)) = t.comments.nodes.split_first() else {
+            continue;
+        };
+        if first.state == "PENDING" || by_author(first) {
+            continue;
+        }
+        summary.threads += 1;
+        summary.answered += usize::from(replies.iter().any(by_author));
+    }
+    summary
 }
 
 #[derive(Deserialize)]
@@ -975,6 +1012,9 @@ struct GqlTimelineRepo {
 struct GqlTimelineContainer {
     #[serde(default)]
     mergeable: Option<String>,
+    /// PR 作者；Issue 沒查，ghost 使用者也是 `None`。
+    #[serde(default)]
+    author: Option<GhAuthor>,
     timeline_items: GqlConnection<GhTimelineItem>,
     #[serde(default)]
     review_threads: GqlConnection<GqlReviewThread>,
@@ -1040,67 +1080,36 @@ struct GqlThreadsPr {
     review_threads: GqlConnection<GqlReviewThread>,
 }
 
-/// 首頁 review threads 加上追頁。回填只針對這一頁**已送出**的 review 留言
-/// （view 會丟掉 PENDING，這裡也不算），所以追到這些留言的 thread 都找到就停：
-/// 一則留言只屬於一個 thread，找到之後後面的頁不可能改變它的狀態。沒有這種
-/// 留言時一頁都不追；找不到的 id（例如 thread 超過 100 則留言）會追到
-/// `MAX_EXTRA_PAGES` 為止。
+/// 首頁 review threads 加上追頁，一律抓完：回應摘要要看每個 thread，不能
+/// 提早停。最多首頁加 `MAX_EXTRA_PAGES` 頁（約 1100 個 thread），超過就截斷，
+/// 摘要的 X 會偏少——這是確定性的，重試也不會變。
 ///
 /// 失敗（fetch、解析、PR 找不到）是暫時性的，回 `Err` 讓使用者按 `r` 重試，
 /// 訊息加前綴——不然畫面上的 `(comments failed: …)` 會誤導成留言載入失敗。
 fn collect_review_threads(
     threads: GqlConnection<GqlReviewThread>,
-    items: &[GhTimelineItem],
     fetch_more: &mut impl FnMut(Target<'_>, &str) -> Result<String, String>,
 ) -> Result<Vec<GqlReviewThread>, String> {
-    let mut pending: FxHashSet<&str> = items
-        .iter()
-        .filter_map(|item| match item {
-            GhTimelineItem::PullRequestReview {
-                comments,
-                submitted_at: Some(_),
-                ..
-            } => Some(comments.nodes.iter().map(|c| c.id.as_str())),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    let need_more = |page: &[GqlReviewThread]| {
-        for c in page.iter().flat_map(|t| &t.comments.nodes) {
-            pending.remove(c.id.as_str());
-        }
-        !pending.is_empty()
-    };
-    collect_pages(
-        &t!("github.what.review_threads"),
-        threads,
-        need_more,
-        |after| {
-            let json = fetch_more(Target::ReviewThreads, after)?;
-            let resp: GqlRepoResp<GqlThreadsRepo> = parse_json(&json)?;
-            resp.data
-                .repository
-                .pull_request
-                .map(|pr| pr.review_threads)
-                .ok_or_else(|| t!("github.error.pr_not_found").into_owned())
-        },
-    )
+    collect_pages(&t!("github.what.review_threads"), threads, |after| {
+        let json = fetch_more(Target::ReviewThreads, after)?;
+        let resp: GqlRepoResp<GqlThreadsRepo> = parse_json(&json)?;
+        resp.data
+            .repository
+            .pull_request
+            .map(|pr| pr.review_threads)
+            .ok_or_else(|| t!("github.error.pr_not_found").into_owned())
+    })
 }
 
 /// 依序抓完一個分頁 connection：`first` 是首頁，`fetch(after)` 抓下一頁，
-/// `need_more` 看過剛收到的那一頁後決定要不要繼續（用不到提早停止就傳
-/// `|_| true`）。停止條件是正規化後的游標（`GqlPageInfo::next_cursor`）加上
+/// 停止條件是正規化後的游標（`GqlPageInfo::next_cursor`）加上
 /// `MAX_EXTRA_PAGES`；失敗訊息以 `what` 與頁碼為前綴，首頁是第 1 頁。
 fn collect_pages<T>(
     what: &str,
     first: GqlConnection<T>,
-    mut need_more: impl FnMut(&[T]) -> bool,
     mut fetch: impl FnMut(&str) -> Result<GqlConnection<T>, String>,
 ) -> Result<Vec<T>, String> {
-    let mut next = first
-        .page_info
-        .next_cursor()
-        .filter(|_| need_more(&first.nodes));
+    let mut next = first.page_info.next_cursor();
     let mut all = first.nodes;
     for page in 2..=1 + MAX_EXTRA_PAGES {
         let Some(after) = next.take() else { break };
@@ -1113,10 +1122,7 @@ fn collect_pages<T>(
             )
             .into_owned()
         })?;
-        next = conn
-            .page_info
-            .next_cursor()
-            .filter(|_| need_more(&conn.nodes));
+        next = conn.page_info.next_cursor();
         all.extend(conn.nodes);
     }
     Ok(all)
@@ -1141,6 +1147,10 @@ struct GqlThreadComments {
 struct GqlReviewThreadCommentId {
     #[serde(default)]
     id: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    author: Option<GhAuthor>,
 }
 
 // head commit 的 check 清單：`commits(last:1)` 只會有 0 或 1 個 node。
@@ -1187,21 +1197,16 @@ fn collect_head_contexts(
     let Some(rollup) = head.commit.status_check_rollup else {
         return Ok(Vec::new());
     };
-    collect_pages(
-        &t!("github.what.ci_checks"),
-        rollup.contexts,
-        |_| true,
-        |after| {
-            let json = fetch_more(Target::Contexts { oid: &oid }, after)?;
-            let resp: GqlRepoResp<GqlContextsRepo> = parse_json(&json)?;
-            resp.data
-                .repository
-                .object
-                .and_then(|o| o.status_check_rollup)
-                .map(|r| r.contexts)
-                .ok_or_else(|| t!("github.error.commit_not_found", oid = oid).into_owned())
-        },
-    )
+    collect_pages(&t!("github.what.ci_checks"), rollup.contexts, |after| {
+        let json = fetch_more(Target::Contexts { oid: &oid }, after)?;
+        let resp: GqlRepoResp<GqlContextsRepo> = parse_json(&json)?;
+        resp.data
+            .repository
+            .object
+            .and_then(|o| o.status_check_rollup)
+            .map(|r| r.contexts)
+            .ok_or_else(|| t!("github.error.commit_not_found", oid = oid).into_owned())
+    })
 }
 
 /// 不能在 enum 上用 `rename_all`：那會改 variant 名，`__typename` 就對不上，
@@ -3569,57 +3574,146 @@ mod tests {
         );
     }
 
-    /// 這一頁的留言都找到 thread 之後就停：一則留言只屬於一個 thread，
-    /// 後面的頁不可能改變它的狀態。
+    /// 回應摘要要看每個 thread：就算這一頁的留言都已找到 thread、或根本沒有已送出的
+    /// review 留言，只要還有下一頁就一律追完。
     #[test]
-    fn review_threads_stop_once_every_comment_is_located() {
-        let all_on_first_page = threads_timeline(
-            vec![thread(true, &["C1"])],
-            page_info(true, Some("t1")),
-            vec![review_node(&["C1"], Some("2026-01-01T00:00:00Z"))],
-        );
-        // `parse` 的 fetch 會 panic：追了頁就是錯
-        let page = parse(&all_on_first_page, GhItemKind::PullRequest).unwrap();
-        assert_eq!(resolved_of(&page), [resolved("C1", true)]);
-
-        let second_page_has_more = threads_timeline(
-            vec![thread(false, &["C1"])],
-            page_info(true, Some("t1")),
-            vec![review_node(&["C1", "C2"], Some("2026-01-01T00:00:00Z"))],
-        );
-        let mut calls = 0;
-        let page =
-            parse_timeline_graphql(&second_page_has_more, GhItemKind::PullRequest, |_, _| {
-                calls += 1;
-                Ok(threads_page(
-                    vec![thread(true, &["C2"])],
-                    page_info(true, Some("t2")),
-                ))
-            })
-            .unwrap();
-        assert_eq!(calls, 1, "C2 在第 2 頁找到，不該再抓第 3 頁");
-        assert_eq!(
-            resolved_of(&page),
-            [resolved("C1", false), resolved("C2", true)]
-        );
-    }
-
-    /// 沒有已送出的 review 留言就不需要 resolved 狀態，一頁都不追；
-    /// 使用者自己的 PENDING 草稿 view 也不顯示，不能拿來觸發追頁。
-    #[test]
-    fn review_threads_are_not_fetched_without_submitted_review_comments() {
+    fn review_threads_follow_every_page_even_when_comments_are_located() {
         for reviews in [
             Vec::new(),
             vec![review_node(&["C1"], None)],
-            vec![review_node(&[], Some("2026-01-01T00:00:00Z"))],
+            vec![review_node(&["C1"], Some("2026-01-01T00:00:00Z"))],
         ] {
-            let json = threads_timeline(
-                vec![thread(false, &["Z"])],
+            let first = threads_timeline(
+                vec![thread(true, &["C1"])],
                 page_info(true, Some("t1")),
                 reviews,
             );
-            parse(&json, GhItemKind::PullRequest).unwrap();
+            let mut calls = Vec::new();
+            parse_timeline_graphql(&first, GhItemKind::PullRequest, |_, after| {
+                calls.push(after.to_string());
+                let more = calls.len() == 1;
+                Ok(threads_page(
+                    vec![thread(false, &["C2"])],
+                    page_info(more, more.then_some("t2")),
+                ))
+            })
+            .unwrap();
+            assert_eq!(calls, ["t1", "t2"]);
         }
+    }
+
+    /// 摘要用的 thread：每則留言 `(作者, state)`，作者 `None` 是 ghost。
+    fn summary_thread(comments: &[(Option<&str>, &str)]) -> GqlReviewThread {
+        let nodes: Vec<_> = comments
+            .iter()
+            .map(|(author, state)| {
+                serde_json::json!({"id": "x", "state": state,
+                    "author": author.map(|login| serde_json::json!({"login": login}))})
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({"comments": {"nodes": nodes}})).unwrap()
+    }
+
+    #[test]
+    fn review_summary_counts_threads_and_author_replies() {
+        let (rev, me) = (Some("rev"), Some("me"));
+        let sub = "SUBMITTED";
+        // (PR 作者, threads, 預期)
+        let cases: Vec<(Option<&str>, Vec<GqlReviewThread>, ReviewSummary)> = vec![
+            // 沒有 thread
+            (
+                me,
+                vec![],
+                ReviewSummary {
+                    threads: 0,
+                    answered: 0,
+                },
+            ),
+            // 作者回覆了第一個，第二個只有 reviewer 互相回覆
+            (
+                me,
+                vec![
+                    summary_thread(&[(rev, sub), (me, sub)]),
+                    summary_thread(&[(rev, sub), (Some("bob"), sub)]),
+                ],
+                ReviewSummary {
+                    threads: 2,
+                    answered: 1,
+                },
+            ),
+            // 作者自己開的 thread 不算
+            (
+                me,
+                vec![summary_thread(&[(me, sub), (rev, sub)])],
+                ReviewSummary {
+                    threads: 0,
+                    answered: 0,
+                },
+            ),
+            // PENDING 草稿不算
+            (
+                me,
+                vec![summary_thread(&[(rev, "PENDING")])],
+                ReviewSummary {
+                    threads: 0,
+                    answered: 0,
+                },
+            ),
+            // ghost 回覆者不是作者
+            (
+                me,
+                vec![summary_thread(&[(rev, sub), (None, sub)])],
+                ReviewSummary {
+                    threads: 1,
+                    answered: 0,
+                },
+            ),
+            // PR 作者是 ghost：兩個 ghost 不能被當成同一個人，沒有人能回覆
+            (
+                None,
+                vec![summary_thread(&[(None, sub), (None, sub)])],
+                ReviewSummary {
+                    threads: 1,
+                    answered: 0,
+                },
+            ),
+            // 空 thread 略過
+            (me, vec![summary_thread(&[])], ReviewSummary::default()),
+        ];
+        for (pr_author, threads, expected) in cases {
+            assert_eq!(review_summary(&threads, pr_author), expected);
+        }
+    }
+
+    /// 從 GraphQL JSON 一路算到 `GhTimelinePage.review_summary`；Issue 沒有 threads。
+    #[test]
+    fn timeline_page_carries_the_review_summary() {
+        let thread_json = |comments: serde_json::Value| serde_json::json!({"isResolved": false, "comments": {"nodes": comments}});
+        let c = |login: &str| serde_json::json!({"id": login, "state": "SUBMITTED", "author": {"login": login}});
+        let json = serde_json::json!({"data": {"repository": {"pullRequest": {
+            "author": {"login": "me"},
+            "reviewThreads": {"pageInfo": page_info(false, None), "nodes": [
+                thread_json(serde_json::json!([c("rev"), c("me")])),
+                thread_json(serde_json::json!([c("rev")])),
+            ]},
+            "timelineItems": {"pageInfo": page_info(false, None), "nodes": []},
+        }}}})
+        .to_string();
+        let page = parse(&json, GhItemKind::PullRequest).unwrap();
+        assert_eq!(
+            page.review_summary,
+            ReviewSummary {
+                threads: 2,
+                answered: 1
+            }
+        );
+
+        let issue = serde_json::json!({"data": {"repository": {"issue": {
+            "timelineItems": {"pageInfo": page_info(false, None), "nodes": []},
+        }}}})
+        .to_string();
+        let page = parse(&issue, GhItemKind::Issue).unwrap();
+        assert_eq!(page.review_summary, ReviewSummary::default());
     }
 
     /// 找不到的 id 會一路追到上限：到頂就截斷、仍回 `Ok`。
