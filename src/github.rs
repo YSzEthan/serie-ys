@@ -160,9 +160,9 @@ pub struct GhPullRequest {
 
 impl GhPullRequest {
     /// 列表顯示用的 head：同 repo 為 `branch`，fork 為 `owner:branch`。
-    /// branch 以數字結尾時只留結尾那串數字（見 `trailing_digits_or_all`）。
+    /// branch 以數字結尾時只留結尾的編號（見 `trailing_number_or_all`）。
     pub fn head_label(&self) -> String {
-        let branch = trailing_digits_or_all(&self.head_ref_name);
+        let branch = trailing_number_or_all(&self.head_ref_name);
         match &self.head_owner {
             Some(owner) => format!("{owner}:{branch}"),
             None => branch.to_string(),
@@ -170,14 +170,25 @@ impl GhPullRequest {
     }
 }
 
-/// `issue/1234` → `1234`、`issue54321` → `54321`；結尾不是數字就原樣回傳。
-fn trailing_digits_or_all(branch: &str) -> &str {
-    let prefix_len = branch.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-    if prefix_len == branch.len() {
-        branch
-    } else {
-        &branch[prefix_len..]
+/// `issue/1234` → `1234`、`issue/1234-v2` → `1234-v2`；結尾不是數字就原樣回傳。
+/// 從結尾往前收，碰到單字（相鄰兩個字母）或連續兩個符號就停。
+fn trailing_number_or_all(branch: &str) -> &str {
+    if !branch.ends_with(|c: char| c.is_ascii_digit()) {
+        return branch;
     }
+    let is_symbol = |c: char| !(c.is_ascii_digit() || c.is_alphabetic());
+    let mut start = branch.len();
+    let mut prev_symbol = false;
+    let mut chars = branch.char_indices().rev().peekable();
+    while let Some((i, c)) = chars.next() {
+        let word = c.is_alphabetic() && chars.peek().is_some_and(|&(_, p)| p.is_alphabetic());
+        if word || (is_symbol(c) && prev_symbol) {
+            break;
+        }
+        prev_symbol = is_symbol(c);
+        start = i;
+    }
+    branch[start..].trim_start_matches(is_symbol)
 }
 
 /// PR 的變更行數，跟 `baseRefName` 一樣是 PR 本身的屬性，隨 PR 清單查詢
@@ -2855,14 +2866,29 @@ mod tests {
     }
 
     #[test]
-    fn trailing_digits_or_all_keeps_only_trailing_number() {
-        assert_eq!(trailing_digits_or_all("issue/1234"), "1234");
-        assert_eq!(trailing_digits_or_all("issue/32"), "32");
-        assert_eq!(trailing_digits_or_all("issue54321"), "54321");
-        assert_eq!(trailing_digits_or_all("26111215"), "26111215");
-        assert_eq!(trailing_digits_or_all("afdfsdaf"), "afdfsdaf");
-        assert_eq!(trailing_digits_or_all("1234-fix"), "1234-fix");
-        assert_eq!(trailing_digits_or_all(""), "");
+    fn trailing_number_or_all_keeps_number_segments() {
+        for (branch, expected) in [
+            ("issue/1234", "1234"),
+            ("issue/32", "32"),
+            ("issue54321", "54321"),
+            ("26111215", "26111215"),
+            ("feature-v2", "v2"),
+            ("issue/3389-2", "3389-2"),
+            ("issue/3389_2", "3389_2"),
+            ("issue/3389-2-3", "3389-2-3"),
+            ("issue/3389-v2", "3389-v2"),
+            ("issue/3389v2", "3389v2"),
+            ("release-v1.2.3", "v1.2.3"),
+            ("feature2", "2"),
+            ("3389-fix-2", "2"),
+            ("3389--2", "2"),
+            ("修正v2", "2"),
+            ("afdfsdaf", "afdfsdaf"),
+            ("1234-fix", "1234-fix"),
+            ("", ""),
+        ] {
+            assert_eq!(trailing_number_or_all(branch), expected, "{branch}");
+        }
     }
 
     /// fork 的 `owner:` 前綴照留，只縮 branch 的部分。
