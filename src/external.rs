@@ -11,6 +11,7 @@ use std::{
 use arboard::Clipboard;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rust_i18n::t;
+use rustc_hash::FxHashSet;
 
 use crate::config::ClipboardConfig;
 
@@ -71,11 +72,12 @@ pub fn is_tmux() -> bool {
     env::var_os("TMUX").is_some()
 }
 
+// 舊版 herdr TUI 給 `HERDR_ENV`，hc（herdr core）只給 `HC_*`。
 fn is_herdr() -> bool {
-    env::var_os("HERDR_ENV").is_some()
+    env::var_os("HERDR_ENV").is_some() || env::var_os("HC_TERMINAL_ID").is_some()
 }
 
-// 多工器（tmux、herdr）的 server 可能在 SSH 前就存在、或本來就常駐在遠端主機，
+// 多工器（tmux、herdr、hc）的 server 可能在 SSH 前就存在、或本來就常駐在遠端主機，
 // pane 內看不到 SSH_* env，導致 arboard 寫進的是遠端主機自己的剪貼簿；只要在
 // 多工器內，一律改走 OSC52 讓外層終端處理。
 fn should_use_osc52() -> bool {
@@ -233,31 +235,51 @@ fn copy_to_clipboard_auto(value: String) -> Result<(), String> {
     })
 }
 
-// argv[0] 的檔名是 herdr、argv[1] 是 remote-client-bridge 才算。
-// 連出去那端的 `ssh … herdr remote-client-bridge` 整行也含這段字串，
-// 所以不能用子字串比對。路徑含空白會漏判，結果等同沒偵測到。
-fn has_herdr_remote_bridge(ps_args: &str) -> bool {
-    ps_args.lines().any(|line| {
-        let mut argv = line.split_whitespace();
-        argv.next()
-            .is_some_and(|p| p.rsplit('/').next() == Some("herdr"))
-            && argv.next() == Some("remote-client-bridge")
+// 輸入是 `ps -o pid=,ppid=,args=` 的輸出。兩種形式命中任一即可：
+// - 舊版 herdr TUI：`herdr remote-client-bridge`
+// - hc：`herdr-core connect` 且父行程是 sshd。本機的 Herdr.app 也會跑同一個指令，
+//   所以一定要看父行程。
+// 只比對 argv[0] 的檔名與 argv[1]：連出去那端的 `ssh … herdr remote-client-bridge`
+// 整行也含這段字串，不能用子字串比對。路徑含空白會漏判，結果等同沒偵測到。
+fn ps_shows_remote_client(ps_out: &str) -> bool {
+    let rows = || {
+        ps_out.lines().filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?;
+            let ppid = fields.next()?;
+            let program = fields.next()?;
+            let name = program.rsplit('/').next()?;
+            Some((pid, ppid, name, fields.next()))
+        })
+    };
+    // macOS 的行程標題是 `sshd-session: user@notty`，Linux 是 `sshd: user@notty`。
+    let sshd_pids: FxHashSet<&str> = rows()
+        .filter(|(_, _, name, _)| name.starts_with("sshd"))
+        .map(|(pid, ..)| pid)
+        .collect();
+    rows().any(|(_, ppid, name, arg)| match (name, arg) {
+        ("herdr", Some("remote-client-bridge")) => true,
+        ("herdr-core", Some("connect")) => sshd_pids.contains(ppid),
+        _ => false,
     })
 }
 
-// 回答的是「有人從別台連進這台主機的 herdr」，不是「這個 pane 正被遠端觀看」
-// ——herdr 0.9.3 沒有後者的 env 或 API。依據是未文件化的內部子命令名稱，
-// herdr 改名後這裡回 false，行為退回直接 spawn。`ww` 避免舊版 procps 在非 tty
-// 下把輸出截到 80 欄；沒有 `ps`（Windows）或執行失敗一律當沒有。
+// 回答的是「有人從別台連進這台主機」，不是「這個 pane 正被遠端觀看」——herdr
+// 0.9.3 與 hc 0.1.23 都沒有後者的 env 或 API。依據是未文件化的內部子命令名稱，
+// 改名後這裡回 false，行為退回直接 spawn；ssh 登入後手動跑 `herdr-core connect`
+// （父行程是 shell）也一樣。
+// `x` 而非 `ax`：sshd 降權後的子行程屬於登入使用者，`ax` 會看到別人的連線而誤判。
+// `ww` 避免舊版 procps 在非 tty 下把輸出截到 80 欄；沒有 `ps`（Windows）或執行
+// 失敗一律當沒有。
 fn herdr_has_remote_client() -> bool {
     Command::new("ps")
-        .args(["xww", "-o", "args="])
+        .args(["xww", "-o", "pid=,ppid=,args="])
         .output()
-        .is_ok_and(|out| has_herdr_remote_bridge(&String::from_utf8_lossy(&out.stdout)))
+        .is_ok_and(|out| ps_shows_remote_client(&String::from_utf8_lossy(&out.stdout)))
 }
 
-// herdr 的 server 常駐在遠端主機時，pane 內看不到 SSH_*，所以另外看有沒有遠端
-// client 連進這台。`is_herdr()` 在前，不在 herdr 內就不 spawn `ps`。
+// herdr／hc 的 server 常駐在遠端主機時，pane 內看不到 SSH_*，所以另外看有沒有遠端
+// client 連進這台。`is_herdr()` 在前，不在裡面就不 spawn `ps`。
 fn viewer_is_remote() -> bool {
     is_ssh_session() || (is_herdr() && herdr_has_remote_client())
 }
@@ -743,27 +765,49 @@ mod tests {
     }
 
     #[test]
-    fn has_herdr_remote_bridge_matches_server_side_bridge() {
-        let ps = "/Users/x/.local/bin/herdr server\n\
-                  /Users/x/.local/bin/herdr remote-client-bridge --idle-timeout-v1\n\
-                  sshd-session: x@notty";
-        assert!(has_herdr_remote_bridge(ps));
-        assert!(has_herdr_remote_bridge("herdr remote-client-bridge"));
+    fn ps_shows_remote_client_matches_server_side_bridge() {
+        for ps in [
+            // 舊版 herdr TUI，不看父行程
+            "  1     0 /Users/x/.local/bin/herdr server\n\
+             20     1 /Users/x/.local/bin/herdr remote-client-bridge --idle-timeout-v1",
+            "20 1 herdr remote-client-bridge",
+            // hc，macOS
+            "73321 73318 sshd-session: x@notty\n\
+             73322 73321 /Users/x/.local/bin/herdr-core connect",
+            // hc，Linux；子行程排在父行程前面
+            "11 10 /home/x/.local/bin/herdr-core connect\n\
+             10  9 sshd: x@notty",
+        ] {
+            assert!(ps_shows_remote_client(ps), "{ps:?}");
+        }
     }
 
     #[test]
-    fn has_herdr_remote_bridge_rejects_lookalikes() {
-        for line in [
-            // 連出去那端：整行含 remote-client-bridge，但 argv[0] 是 ssh
-            "ssh -C -F /tmp/config -S /tmp/hssh-%C host herdr remote-client-bridge",
-            "zsh -c herdr remote-client-bridge",
-            "/x/herdr-foo remote-client-bridge",
-            "/x/notherdr remote-client-bridge",
-            "/x/herdr server",
+    fn ps_shows_remote_client_rejects_lookalikes() {
+        for ps in [
+            // 連出去那端：整行含子命令字串，但 argv[0] 是 ssh
+            "5 1 ssh -C -S /tmp/hssh-%C host herdr remote-client-bridge",
+            "5 1 ssh -S /tmp/s -T host sh -c 'exec \"$p\" connect'",
+            "5 1 zsh -c herdr remote-client-bridge",
+            "5 1 /x/herdr-foo remote-client-bridge",
+            "5 1 /x/notherdr remote-client-bridge",
+            "5 1 /x/herdr server",
+            // 本機的 Herdr.app
+            "9 1 /Applications/Herdr.app/Contents/MacOS/Herdr\n\
+             10 9 /x/herdr-core connect",
+            // 有 sshd（例如有人 ssh 進來 git push），但不是 connect 的父行程
+            "9 1 /Applications/Herdr.app/Contents/MacOS/Herdr\n\
+             10 9 /x/herdr-core connect\n\
+             30 29 sshd-session: x@notty\n\
+             31 30 git-upload-pack /repo",
+            "9 1 sshd-session: x@notty\n10 9 /x/herdr-core hold --socket /tmp/s",
+            "9 1 sshd-session: x@notty\n10 9 /x/herdr-core --hc-launchd /tmp/r",
+            // 父行程不在清單裡
+            "10 9 /x/herdr-core connect",
             "node /x/plugins/claude-auto-retry/bin/main.js monitor term_1",
             "",
         ] {
-            assert!(!has_herdr_remote_bridge(line), "{line:?}");
+            assert!(!ps_shows_remote_client(ps), "{ps:?}");
         }
     }
 
