@@ -1,0 +1,7 @@
+●─╮  Merge branch 'd'
+●─│─╮  Merge branch 'c'
+│ ● │  Start d
+●─╯ │  Merge branch 'a'
+│   ●  Start c
+●─╮─╯  Merge branch 'b'
+│ ●  Start b

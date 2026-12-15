@@ -2203,6 +2203,1044 @@ fn virtual_row_filtered_001() -> TestResult {
     Ok(())
 }
 
+/// upstream branch_011：兩兩一組的 branch 在 master 的中間 commit 之後相互接替。
+#[test]
+fn branch_011() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+    let mut date = date(2024, 1, 1);
+    let mut next_date = || {
+        let result = date.to_string();
+        date = date.checked_add(1.day()).unwrap();
+        result
+    };
+
+    git.init();
+    git.commit("Initial commit", &next_date());
+
+    for branch in ["a", "b", "c", "d"] {
+        git.checkout("master");
+        git.checkout_b(branch);
+        git.commit(&format!("Start {branch}"), &next_date());
+    }
+
+    for (merged, started) in [(["c", "d"], ["e", "f"]), (["a", "b"], ["g", "h"])] {
+        git.checkout("master");
+        for branch in merged {
+            git.merge(&[branch], &next_date());
+        }
+        git.commit("Update main", &next_date());
+
+        for branch in started {
+            git.checkout("master");
+            git.checkout_b(branch);
+            git.commit(&format!("Start {branch}"), &next_date());
+        }
+    }
+
+    git.checkout("master");
+    for branch in ["e", "f", "g", "h"] {
+        git.merge(&[branch], &next_date());
+    }
+
+    git.log();
+
+    let options = &[
+        GenerateGraphOption::new("branch_011_chrono", git::SortCommit::Chronological),
+        GenerateGraphOption::new("branch_011_topo", git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, "branch_011");
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+/// upstream merge_013：為 a 預留 merge 線，會迫使 b 的繞道多佔一欄。
+#[test]
+fn merge_013() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+
+    git.init();
+    git.commit("Initial commit", "2024-01-01");
+
+    git.checkout_b("a");
+    git.commit("Start a", "2024-01-02");
+
+    git.checkout("master");
+    git.checkout_b("b");
+    git.commit("Start b", "2024-01-03");
+
+    git.checkout("master");
+    git.merge(&["a"], "2024-01-04");
+    git.checkout_b("c");
+    git.commit("Start c", "2024-01-05");
+
+    git.checkout("b");
+    git.checkout_b("d");
+    git.commit("Follow up on b", "2024-01-06");
+
+    git.checkout("master");
+    git.merge(&["b"], "2024-01-07");
+    git.checkout_b("e");
+    git.commit("Start e", "2024-01-08");
+
+    git.checkout("master");
+    git.merge(&["c"], "2024-01-09");
+    git.merge(&["e"], "2024-01-10");
+    git.merge(&["d"], "2024-01-11");
+
+    git.log();
+
+    let options = &[
+        GenerateGraphOption::new("merge_013_chrono", git::SortCommit::Chronological),
+        GenerateGraphOption::new("merge_013_topo", git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, "merge_013");
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+/// upstream merge_014：master 的同一個 commit 分別 merge 進 a 與 b，兩者可共用一條繞道。
+#[test]
+fn merge_014() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+
+    git.init();
+    git.commit("Initial commit", "2024-01-01");
+
+    git.checkout_b("a");
+    git.commit("Start a", "2024-01-02");
+
+    git.checkout("master");
+    git.checkout_b("b");
+    git.commit("Start b", "2024-01-03");
+
+    git.checkout("master");
+    git.commit("Update main 1", "2024-01-04");
+    git.checkout("b");
+    git.merge(&["master"], "2024-01-05");
+    git.commit("Continue b", "2024-01-06");
+
+    git.checkout("master");
+    git.commit("Update main 2", "2024-01-07");
+    git.checkout("b");
+    git.merge(&["master"], "2024-01-08");
+    git.checkout("a");
+    git.merge(&["master"], "2024-01-09");
+
+    git.checkout("master");
+    git.commit("Update main 3", "2024-01-10");
+    git.merge(&["b"], "2024-01-11");
+    git.checkout_b("c");
+    git.commit("Start c", "2024-01-12");
+
+    git.checkout("master");
+    git.commit("Update main 4", "2024-01-13");
+    git.checkout("c");
+    git.merge(&["master"], "2024-01-14");
+
+    git.checkout("master");
+    git.merge(&["a"], "2024-01-15");
+    git.merge(&["c"], "2024-01-16");
+
+    git.log();
+
+    let options = &[
+        GenerateGraphOption::new("merge_014_chrono", git::SortCommit::Chronological),
+        GenerateGraphOption::new("merge_014_topo", git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, "merge_014");
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+/// upstream complex_005：c 最短的繞道要涵蓋 a 與 b 所需的欄。
+#[test]
+fn complex_005() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+    let mut date = date(2024, 1, 1);
+    let mut next_date = || {
+        let result = date.to_string();
+        date = date.checked_add(1.day()).unwrap();
+        result
+    };
+
+    git.init();
+    git.commit("Initial commit", &next_date());
+
+    for branch in ["a", "b", "c"] {
+        git.checkout("master");
+        git.checkout_b(branch);
+        git.commit(&format!("Start {branch}"), &next_date());
+    }
+
+    git.checkout("master");
+    git.merge(&["b"], &next_date());
+
+    git.checkout("c");
+    git.checkout_b("d");
+    git.commit("Follow up on c", &next_date());
+
+    git.checkout("master");
+    git.merge(&["c"], &next_date());
+    git.checkout_b("e");
+    git.commit("Start e", &next_date());
+
+    git.checkout("master");
+    git.merge(&["a"], &next_date());
+
+    for branch in ["d", "e"] {
+        git.checkout(branch);
+        git.commit(&format!("Continue {branch}"), &next_date());
+    }
+
+    for branch in ["f", "g"] {
+        git.checkout("master");
+        git.checkout_b(branch);
+        git.commit(&format!("Start {branch}"), &next_date());
+    }
+
+    git.checkout("master");
+    for branch in ["f", "g", "e", "d"] {
+        git.merge(&[branch], &next_date());
+    }
+
+    git.log();
+
+    let options = &[
+        GenerateGraphOption::new("complex_005_chrono", git::SortCommit::Chronological),
+        GenerateGraphOption::new("complex_005_topo", git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, "complex_005");
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+/// upstream complex_006：重用 f 的欄給 a，會迫使 c 的 merge 繞過 d 並多開一欄。
+#[test]
+fn complex_006() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+
+    git.init();
+    git.commit("Initial commit", "2024-01-01");
+
+    git.checkout_b("a");
+    git.commit("Start a", "2024-01-02");
+
+    git.checkout("master");
+    git.checkout_b("b");
+    git.commit("Start b", "2024-01-03");
+
+    git.checkout("master");
+    git.merge(&["b"], "2024-01-04");
+    git.checkout_b("c");
+    git.commit("Start c", "2024-01-05");
+    git.checkout_b("d");
+    git.commit("Follow up on c", "2024-01-06");
+
+    git.checkout("master");
+    git.merge(&["a"], "2024-01-07");
+    git.checkout_b("e");
+    git.commit("Start e", "2024-01-08");
+
+    git.checkout("master");
+    git.merge(&["c"], "2024-01-09");
+    git.checkout_b("f");
+    git.commit("Start f", "2024-01-10");
+
+    git.checkout("master");
+    git.merge(&["d"], "2024-01-11");
+    git.merge(&["f"], "2024-01-12");
+    git.merge(&["e"], "2024-01-13");
+
+    git.log();
+
+    let options = &[
+        GenerateGraphOption::new("complex_006_chrono", git::SortCommit::Chronological),
+        GenerateGraphOption::new("complex_006_topo", git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, "complex_006");
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+/// upstream complex_008：若先走最舊的 merge，會迫使 c 的繞道多佔一欄。
+#[test]
+fn complex_008() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+
+    git.init();
+    git.commit("Initial commit", "2024-01-01");
+
+    git.checkout_b("a");
+    git.commit("Start a", "2024-01-02");
+    git.checkout_b("b");
+    git.commit("Follow up on a", "2024-01-03");
+
+    git.checkout("master");
+    git.merge(&["a"], "2024-01-04");
+    git.checkout("b");
+    git.checkout_b("c");
+    git.commit("Follow up on b", "2024-01-05");
+
+    git.checkout("master");
+    git.merge(&["b"], "2024-01-06");
+    git.checkout_b("d");
+    git.commit("Start d", "2024-01-07");
+
+    git.checkout("c");
+    git.checkout_b("e");
+    git.commit("Follow up on c", "2024-01-08");
+
+    git.checkout("master");
+    git.merge(&["c"], "2024-01-09");
+    git.merge(&["d"], "2024-01-10");
+    git.merge(&["e"], "2024-01-11");
+
+    git.log();
+
+    let options = &[
+        GenerateGraphOption::new("complex_008_chrono", git::SortCommit::Chronological),
+        GenerateGraphOption::new("complex_008_topo", git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, "complex_008");
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+/// upstream complex_010：永遠選最後一個空出來的欄，會讓 a 的繞道變寬。
+#[test]
+fn complex_010() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+
+    git.init();
+    git.commit("Initial commit", "2024-01-01");
+
+    git.checkout_b("a");
+    git.commit("Start a", "2024-01-02");
+
+    git.checkout("master");
+    git.checkout_b("b");
+    git.commit("Start b", "2024-01-03");
+
+    git.checkout("a");
+    git.checkout_b("c");
+    git.commit("Follow up on a", "2024-01-04");
+
+    git.checkout("master");
+    git.merge(&["b"], "2024-01-05");
+
+    git.checkout("c");
+    git.commit("Continue c", "2024-01-06");
+
+    git.checkout("master");
+    git.merge(&["a"], "2024-01-07");
+
+    git.checkout("c");
+    git.checkout_b("d");
+    git.commit("Follow up on c", "2024-01-08");
+
+    git.checkout("master");
+    git.checkout_b("e");
+    git.commit("Start e", "2024-01-09");
+
+    git.checkout("master");
+    git.merge(&["c"], "2024-01-10");
+
+    git.checkout_b("f");
+    git.commit("Start f", "2024-01-11");
+
+    git.checkout("master");
+    git.merge(&["f"], "2024-01-12");
+    git.merge(&["d"], "2024-01-13");
+    git.merge(&["e"], "2024-01-14");
+
+    git.log();
+
+    let options = &[
+        GenerateGraphOption::new("complex_010_chrono", git::SortCommit::Chronological),
+        GenerateGraphOption::new("complex_010_topo", git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, "complex_010");
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+/// upstream complex_011：先走最長的繞道，可讓 b 與 e 共用一欄。
+#[test]
+fn complex_011() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+
+    git.init();
+    git.commit("Initial commit", "2024-01-01");
+
+    git.checkout_b("a");
+    git.commit("Start a", "2024-01-02");
+
+    git.checkout("master");
+    git.checkout_b("b");
+    git.commit("Start b", "2024-01-03");
+
+    git.checkout("master");
+    git.checkout_b("c");
+    git.commit("Start c", "2024-01-04");
+
+    git.checkout("master");
+    git.commit("Update main 1", "2024-01-05");
+
+    git.checkout("b");
+    git.merge(&["master"], "2024-01-06");
+
+    git.checkout("master");
+    git.checkout_b("d");
+    git.commit("Start d", "2024-01-07");
+
+    git.checkout("master");
+    git.merge(&["d"], "2024-01-08");
+
+    git.checkout("a");
+    git.merge(&["master"], "2024-01-09");
+
+    git.checkout("master");
+    git.merge(&["c"], "2024-01-10");
+    git.merge(&["b"], "2024-01-11");
+
+    git.checkout_b("e");
+    git.commit("Start e", "2024-01-12");
+
+    git.checkout("a");
+    git.merge(&["master"], "2024-01-13");
+
+    git.checkout("master");
+    git.commit("Update main 2", "2024-01-14");
+
+    git.checkout("a");
+    git.merge(&["master"], "2024-01-15");
+
+    git.checkout("master");
+    git.commit("Update main 3", "2024-01-16");
+
+    git.checkout("e");
+    git.merge(&["master"], "2024-01-17");
+
+    git.checkout("master");
+    git.merge(&["a"], "2024-01-18");
+
+    git.checkout_b("f");
+    git.commit("Start f", "2024-01-19");
+
+    git.checkout("master");
+    git.checkout_b("g");
+    git.commit("Start g", "2024-01-20");
+
+    git.checkout("master");
+    git.merge(&["e"], "2024-01-21");
+    git.merge(&["g"], "2024-01-22");
+    git.merge(&["f"], "2024-01-23");
+
+    git.log();
+
+    let options = &[
+        GenerateGraphOption::new("complex_011_chrono", git::SortCommit::Chronological),
+        GenerateGraphOption::new("complex_011_topo", git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, "complex_011");
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+/// upstream complex_012：五條同步線不論正向或反向的 parent 順序，都需要多一欄。
+#[test]
+fn complex_012() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+
+    git.init();
+    git.commit("Initial commit", "2024-01-01");
+
+    git.checkout_b("a");
+    git.commit("Start a", "2024-01-02");
+
+    git.checkout("master");
+    git.checkout_b("b");
+    git.commit("Start b", "2024-01-03");
+
+    git.checkout("master");
+    git.merge(&["a"], "2024-01-04");
+
+    git.checkout_b("c");
+    git.commit("Start c", "2024-01-05");
+
+    git.checkout("master");
+    git.checkout_b("d");
+    git.commit("Start d", "2024-01-06");
+
+    git.checkout("b");
+    git.merge(&["master"], "2024-01-07");
+
+    git.checkout("master");
+    git.checkout_b("e");
+    git.commit("Start e", "2024-01-08");
+
+    git.checkout("master");
+    git.merge(&["d"], "2024-01-09");
+
+    git.checkout("c");
+    git.merge(&["master"], "2024-01-10");
+
+    git.checkout("master");
+    git.merge(&["e"], "2024-01-11");
+
+    git.checkout_b("f");
+    git.commit("Start f", "2024-01-12");
+
+    git.checkout("b");
+    git.merge(&["master"], "2024-01-13");
+
+    git.checkout("master");
+    git.merge(&["c"], "2024-01-14");
+
+    git.checkout_b("g");
+    git.commit("Start g", "2024-01-15");
+
+    git.checkout("master");
+    git.merge(&["f"], "2024-01-16");
+
+    git.checkout("g");
+    git.merge(&["master"], "2024-01-17");
+
+    git.checkout("master");
+    git.checkout_b("h");
+    git.commit("Start h", "2024-01-18");
+
+    git.checkout("master");
+    git.merge(&["b"], "2024-01-19");
+
+    git.checkout("h");
+    git.merge(&["master"], "2024-01-20");
+
+    git.checkout("master");
+    git.checkout_b("i");
+    git.commit("Start i", "2024-01-21");
+
+    git.checkout("master");
+    git.checkout_b("j");
+    git.commit("Start j", "2024-01-22");
+
+    git.checkout("master");
+    git.merge(&["j"], "2024-01-23");
+    git.merge(&["i"], "2024-01-24");
+    git.merge(&["h"], "2024-01-25");
+    git.merge(&["g"], "2024-01-26");
+
+    git.log();
+
+    let options = &[
+        GenerateGraphOption::new("complex_012_chrono", git::SortCommit::Chronological),
+        GenerateGraphOption::new("complex_012_topo", git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, "complex_012");
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+#[test]
+fn branch_010_open() -> TestResult {
+    branch_010(
+        ["branch_010_open_chrono", "branch_010_open_topo"],
+        None,
+        false,
+    )
+}
+
+#[test]
+fn branch_010_merged() -> TestResult {
+    branch_010(
+        ["branch_010_merged_chrono", "branch_010_merged_topo"],
+        Some("branch_010_merged_chrono_max_count_7"),
+        true,
+    )
+}
+
+/// upstream branch_010：同一時間只有兩條 branch 重疊：a 與 d 可共用一欄，b 與 c 也可共用一欄。
+///
+/// `max_count_name` 給定時另外輸出 `max_count(7)` 的版本：a 的 merge 可見，
+/// 但它的第二個 parent 落在載入範圍之外。
+fn branch_010(
+    names: [&'static str; 2],
+    max_count_name: Option<&'static str>,
+    merge_d: bool,
+) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+
+    git.init();
+    git.commit("Initial commit", "2024-01-01");
+
+    git.checkout_b("a");
+    git.commit("Start a", "2024-01-02");
+
+    git.checkout("master");
+    git.checkout_b("b");
+    git.commit("Start b", "2024-01-03");
+
+    git.checkout("master");
+    git.merge(&["b"], "2024-01-04");
+    git.checkout_b("c");
+    git.commit("Start c", "2024-01-05");
+
+    git.checkout("master");
+    git.merge(&["a"], "2024-01-06");
+    git.checkout_b("d");
+    git.commit("Start d", "2024-01-07");
+
+    git.checkout("master");
+    git.merge(&["c"], "2024-01-08");
+    if merge_d {
+        git.merge(&["d"], "2024-01-09");
+    }
+
+    git.log();
+
+    let [chrono, topo] = names;
+    let mut options = vec![
+        GenerateGraphOption::new(chrono, git::SortCommit::Chronological),
+        GenerateGraphOption::new(topo, git::SortCommit::Topological),
+    ];
+    if let Some(name) = max_count_name {
+        options
+            .push(GenerateGraphOption::new(name, git::SortCommit::Chronological).with_max_count(7));
+    }
+
+    copy_git_dir(repo_path, chrono.trim_end_matches("_chrono"));
+
+    generate_and_output_text_graphs(repo_path, &options);
+    assert_text_graphs(&options);
+
+    Ok(())
+}
+
+#[test]
+fn merge_012_open() -> TestResult {
+    merge_012(["merge_012_open_chrono", "merge_012_open_topo"], false)
+}
+
+#[test]
+fn merge_012_merged() -> TestResult {
+    merge_012(["merge_012_merged_chrono", "merge_012_merged_topo"], true)
+}
+
+/// upstream merge_012：branch d 從 b 的 tip 長出來，b 的 merge 繞道可能先擠掉 c 再擠掉 a。
+fn merge_012(names: [&'static str; 2], merge_followup: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+
+    git.init();
+    git.commit("Initial commit", "2024-01-01");
+
+    git.checkout_b("a");
+    git.commit("Start a", "2024-01-02");
+
+    git.checkout("master");
+    git.checkout_b("b");
+    git.commit("Start b", "2024-01-03");
+
+    git.checkout("master");
+    git.checkout_b("c");
+    git.commit("Start c", "2024-01-04");
+
+    git.checkout("master");
+    git.merge(&["a"], "2024-01-05");
+
+    git.checkout("b");
+    git.commit("Continue b", "2024-01-06");
+    git.checkout_b("d");
+    git.commit("Follow up on b", "2024-01-07");
+
+    git.checkout("master");
+    git.merge(&["c"], "2024-01-08");
+    git.merge(&["b"], "2024-01-09");
+    if merge_followup {
+        git.merge(&["d"], "2024-01-10");
+    }
+
+    git.log();
+
+    let [chrono, topo] = names;
+    let options = &[
+        GenerateGraphOption::new(chrono, git::SortCommit::Chronological),
+        GenerateGraphOption::new(topo, git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, chrono.trim_end_matches("_chrono"));
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+#[test]
+fn merge_015_direct() -> TestResult {
+    merge_015("merge_015_direct_topo", false)
+}
+
+#[test]
+fn merge_015_detour() -> TestResult {
+    merge_015("merge_015_detour_topo", true)
+}
+
+/// upstream merge_015：branch a 與 c 同步同一個 commit：除非 d、e 插進來，否則只有 c 需要繞道。
+fn merge_015(name: &'static str, extra_branches: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+
+    git.init();
+    git.commit("Initial commit", "2024-01-01");
+
+    git.checkout_b("a");
+    git.commit("Start a", "2024-01-02");
+    git.checkout("master");
+    git.checkout_b("b");
+    git.commit("Start b", "2024-01-03");
+    git.checkout("master");
+    git.checkout_b("c");
+    git.commit("Start c", "2024-01-04");
+
+    git.checkout("master");
+    git.merge(&["b"], "2024-01-05");
+    git.checkout("c");
+    git.merge(&["master"], "2024-01-06");
+
+    if extra_branches {
+        git.checkout("master");
+        git.checkout_b("d");
+        git.commit("Start d", "2024-01-07");
+    }
+
+    git.checkout("a");
+    git.merge(&["master"], "2024-01-08");
+
+    git.checkout("master");
+    if extra_branches {
+        git.checkout_b("e");
+        git.commit("Start e", "2024-01-09");
+        git.checkout("master");
+        git.merge(&["e"], "2024-01-10");
+    }
+    git.merge(&["a"], "2024-01-11");
+    if extra_branches {
+        git.merge(&["d"], "2024-01-12");
+    }
+    git.merge(&["c"], "2024-01-13");
+
+    git.log();
+
+    let options = &[GenerateGraphOption::new(name, git::SortCommit::Topological)];
+
+    copy_git_dir(repo_path, name);
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+#[test]
+fn merge_016_short() -> TestResult {
+    merge_016("merge_016_short_topo", false)
+}
+
+#[test]
+fn merge_016_wide() -> TestResult {
+    merge_016("merge_016_wide_topo", true)
+}
+
+/// upstream merge_016：即使 b 與 a 之間還有其他 merge，同步進 c 的線仍可使用 b 的欄。
+fn merge_016(name: &'static str, extra_branches: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+
+    git.init();
+    git.commit("Initial commit", "2024-01-01");
+
+    git.checkout_b("a");
+    git.commit("Start a", "2024-01-02");
+    git.checkout("master");
+    git.checkout_b("b");
+    git.commit("Start b", "2024-01-03");
+    git.checkout("master");
+    git.checkout_b("c");
+    git.commit("Start c", "2024-01-04");
+
+    if extra_branches {
+        for (branch, date) in [
+            ("g", "2024-01-05"),
+            ("h", "2024-01-06"),
+            ("i", "2024-01-07"),
+        ] {
+            git.checkout("master");
+            git.checkout_b(branch);
+            git.commit(&format!("Start {branch}"), date);
+        }
+    }
+
+    git.checkout("master");
+    git.merge(&["b"], "2024-01-08");
+    git.checkout("c");
+    git.merge(&["master"], "2024-01-09");
+
+    git.checkout("master");
+    if extra_branches {
+        git.merge(&["g"], "2024-01-10");
+        git.merge(&["h"], "2024-01-11");
+        git.merge(&["i"], "2024-01-12");
+    }
+    git.merge(&["a"], "2024-01-13");
+    git.checkout_b("d");
+    git.commit("Start d", "2024-01-14");
+
+    git.checkout("master");
+    git.merge(&["c"], "2024-01-15");
+    git.checkout_b("e");
+    git.commit("Start e", "2024-01-16");
+    git.checkout("master");
+    git.checkout_b("f");
+    git.commit("Start f", "2024-01-17");
+
+    git.checkout("master");
+    git.merge(&["d"], "2024-01-18");
+    git.merge(&["e"], "2024-01-19");
+    git.merge(&["f"], "2024-01-20");
+
+    git.log();
+
+    let options = &[GenerateGraphOption::new(name, git::SortCommit::Topological)];
+
+    copy_git_dir(repo_path, name);
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+#[test]
+fn complex_007_standalone() -> TestResult {
+    complex_007(["complex_007_chrono", "complex_007_topo"], false)
+}
+
+#[test]
+fn complex_007_wider() -> TestResult {
+    complex_007(["complex_007_wider_chrono", "complex_007_wider_topo"], true)
+}
+
+/// upstream complex_007：交錯的 master 同步進 a 與 d，留下兩條互不相交的繞道。
+fn complex_007(names: [&'static str; 2], extra_branches: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+
+    git.init();
+    git.commit("Initial commit", "2024-01-01");
+
+    git.checkout_b("b");
+    git.commit("Start b", "2024-01-02");
+    git.checkout("master");
+    git.checkout_b("a");
+    git.commit("Start a", "2024-01-03");
+
+    git.checkout("master");
+    git.merge(&["b"], "2024-01-04");
+    git.checkout("a");
+    git.merge(&["master"], "2024-01-05");
+
+    git.checkout("master");
+    git.commit("Update main", "2024-01-06");
+    git.checkout_b("c");
+    git.commit("Start c", "2024-01-07");
+    git.checkout("master");
+    git.checkout_b("d");
+    git.commit("Start d", "2024-01-08");
+
+    git.checkout("master");
+    git.merge(&["c"], "2024-01-09");
+    git.checkout("d");
+    git.merge(&["master"], "2024-01-10");
+
+    git.checkout("master");
+    git.merge(&["a"], "2024-01-11");
+    git.checkout_b("e");
+    git.commit("Start e", "2024-01-12");
+    git.checkout("d");
+    git.merge(&["master"], "2024-01-13");
+
+    git.checkout("master");
+    git.merge(&["e"], "2024-01-14");
+    git.merge(&["d"], "2024-01-15");
+
+    if extra_branches {
+        // A wider group of unrelated branches should leave the earlier detours unchanged.
+        git.commit("Update main", "2024-01-16");
+        let mut date = date(2024, 1, 17);
+        let mut next_date = || {
+            let result = date.to_string();
+            date = date.checked_add(1.day()).unwrap();
+            result
+        };
+        let branches = ["f", "g", "h", "i", "j"];
+        for branch in branches {
+            git.checkout("master");
+            git.checkout_b(branch);
+            git.commit(&format!("Start {branch}"), &next_date());
+        }
+        git.checkout("master");
+        for branch in branches {
+            git.merge(&[branch], &next_date());
+        }
+    }
+
+    git.log();
+
+    let [chrono, topo] = names;
+    let options = &[
+        GenerateGraphOption::new(chrono, git::SortCommit::Chronological),
+        GenerateGraphOption::new(topo, git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, chrono.trim_end_matches("_chrono"));
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
+#[test]
+fn complex_009_open() -> TestResult {
+    complex_009(["complex_009_open_chrono", "complex_009_open_topo"], false)
+}
+
+#[test]
+fn complex_009_merged() -> TestResult {
+    complex_009(
+        ["complex_009_merged_chrono", "complex_009_merged_topo"],
+        true,
+    )
+}
+
+/// upstream complex_009：branch a 與 d 可共用一欄，把 e 的欄留給 b 的繞道。
+fn complex_009(names: [&'static str; 2], merge_e: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = &GitRepository::new(repo_path);
+
+    git.init();
+    git.commit("Initial commit", "2024-01-01");
+
+    git.checkout_b("a");
+    git.commit("Start a", "2024-01-02");
+
+    git.checkout("master");
+    git.checkout_b("b");
+    git.commit("Start b", "2024-01-03");
+
+    git.checkout("master");
+    git.merge(&["a"], "2024-01-04");
+    git.commit("Update main", "2024-01-05");
+
+    git.checkout("b");
+    git.checkout_b("c");
+    git.commit("Follow up on b", "2024-01-06");
+
+    git.checkout("master");
+    git.checkout_b("d");
+    git.commit("Start d", "2024-01-07");
+
+    git.checkout("master");
+    git.merge(&["b"], "2024-01-08");
+
+    git.checkout_b("e");
+    git.commit("Start e", "2024-01-09");
+
+    git.checkout("master");
+    git.merge(&["c"], "2024-01-10");
+    git.merge(&["d"], "2024-01-11");
+    if merge_e {
+        git.merge(&["e"], "2024-01-12");
+    }
+
+    git.log();
+
+    let [chrono, topo] = names;
+    let options = &[
+        GenerateGraphOption::new(chrono, git::SortCommit::Chronological),
+        GenerateGraphOption::new(topo, git::SortCommit::Topological),
+    ];
+
+    copy_git_dir(repo_path, chrono.trim_end_matches("_chrono"));
+
+    generate_and_output_text_graphs(repo_path, options);
+    assert_text_graphs(options);
+
+    Ok(())
+}
+
 struct GitRepository<'a> {
     path: &'a Path,
 }
