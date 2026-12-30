@@ -707,8 +707,9 @@ impl App<'_> {
                     number,
                     kind,
                     after,
+                    ci_rows,
                 } => {
-                    self.load_github_timeline(number, kind, after);
+                    self.load_github_timeline(number, kind, after, ci_rows);
                 }
                 AppEvent::GitHubTimelineLoaded {
                     number,
@@ -2089,11 +2090,19 @@ impl App<'_> {
         });
     }
 
-    fn load_github_timeline(&self, number: u64, kind: GhItemKind, after: Option<String>) {
+    fn load_github_timeline(
+        &self,
+        number: u64,
+        kind: GhItemKind,
+        after: Option<String>,
+        ci_rows: Vec<u64>,
+    ) {
         let repo_path = self.repository.path().to_path_buf();
         let tx = self.ec.sender();
         std::thread::spawn(move || {
-            match crate::github::get_timeline(&repo_path, number, kind, after.as_deref()) {
+            let result =
+                crate::github::get_timeline(&repo_path, number, kind, after.as_deref(), &ci_rows);
+            match result {
                 Ok(page) => tx.send(AppEvent::GitHubTimelineLoaded {
                     number,
                     kind,

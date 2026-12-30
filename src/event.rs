@@ -157,6 +157,8 @@ pub enum AppEvent {
         number: u64,
         kind: crate::github::GhItemKind,
         after: Option<String>,
+        /// 同一個請求順便更新 CI 顏色的 PR 編號。
+        ci_rows: Vec<u64>,
     },
     GitHubTimelineLoaded {
         number: u64,

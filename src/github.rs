@@ -156,6 +156,10 @@ pub struct GhPullRequest {
     #[serde(default, rename = "closingIssuesReferences")]
     pub linked_issues: Vec<GhRelatedIssue>,
     pub diff_stat: DiffStat,
+    /// head commit 的 CI rollup；`None` = 沒有任何 check。列表上色只認這個值，
+    /// 不拿 timeline 去重後的 `ci_checks` 推導（見 `head_ci_checks`，兩者可能不同）。
+    #[serde(skip)]
+    pub ci: Option<CheckState>,
 }
 
 impl GhPullRequest {
@@ -218,18 +222,32 @@ pub struct GitHubData {
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn run_gh(path: &Path, args: &[&str]) -> Result<String, String> {
+    let (stdout, failure) = run_gh_partial(path, args)?;
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(stdout),
+    }
+}
+
+/// 同 [`run_gh`]，但指令失敗時仍交出 stdout：GraphQL 回應帶 `errors` 時 `gh`
+/// 以非零碼結束，`data` 卻可能是完整的。第二個值是失敗訊息。
+fn run_gh_partial(path: &Path, args: &[&str]) -> Result<(String, Option<String>), String> {
     let mut cmd = Command::new("gh");
     cmd.args(args).current_dir(path);
 
     let output = run_with_timeout(cmd, None, GH_TIMEOUT)?;
 
-    if !output.status.success() {
+    let failure = (!output.status.success()).then(|| {
         let stderr = crate::process::stderr_summary(&output.stderr);
-        return Err(t!("github.error.gh_failed", detail = stderr).into_owned());
-    }
+        t!("github.error.gh_failed", detail = stderr).into_owned()
+    });
 
-    String::from_utf8(output.stdout)
-        .map_err(|e| t!("github.error.invalid_utf8", detail = e).into_owned())
+    match String::from_utf8(output.stdout) {
+        Ok(stdout) => Ok((stdout, failure)),
+        Err(e) => {
+            Err(failure.unwrap_or_else(|| t!("github.error.invalid_utf8", detail = e).into_owned()))
+        }
+    }
 }
 
 pub fn list_issues(
@@ -459,6 +477,7 @@ pub fn list_pull_requests(
                         author {{ login }}
                         labels(first:20) {{ nodes {{ name color }} }}
                         closingIssuesReferences(first:20) {{ nodes {{ number title state url }} }}
+                        {ROLLUP_STATE_FRAGMENT}
                     }}
                 }}
             }}
@@ -476,8 +495,17 @@ pub fn list_pull_requests(
         args.push("-f");
         args.push(&after_f);
     }
-    let json = run_gh(path, &args)?;
-    parse_prs_graphql(&json)
+    let (json, failure) = run_gh_partial(path, &args)?;
+    parse_prs_response(&json, failure)
+}
+
+/// 清單查詢失敗但 `data` 完整時照樣採用：CI 欄位讀不到（例如 token 沒有
+/// check 權限）不該讓整份 PR 清單消失。解析不出來才回原本的錯誤。
+fn parse_prs_response(
+    json: &str,
+    failure: Option<String>,
+) -> Result<GhPage<GhPullRequest>, String> {
+    parse_prs_graphql(json).map_err(|e| failure.unwrap_or(e))
 }
 
 fn parse_prs_graphql(json: &str) -> Result<GhPage<GhPullRequest>, String> {
@@ -557,6 +585,8 @@ struct GqlPrNode {
     closing_issues_references: GqlConnection<GhRelatedIssue>,
     #[serde(flatten)]
     diff_stat: DiffStat,
+    #[serde(default)]
+    commits: GqlConnection<GqlHeadCommit>,
 }
 
 impl GqlPrNode {
@@ -591,6 +621,7 @@ impl GqlPrNode {
             updated_at: self.updated_at.unwrap_or_default(),
             linked_issues: self.closing_issues_references.nodes,
             diff_stat: self.diff_stat,
+            ci: rollup_state(&self.commits),
         }
     }
 }
@@ -735,6 +766,8 @@ pub struct GhTimelinePage {
     /// review 回應摘要，每頁都算（Issue 與沒有 thread 的 PR 是 `{0, 0}`），
     /// 與 `ci_checks` 同一個約定：呼叫端只在首頁採用。
     pub review_summary: ReviewSummary,
+    /// 同一個請求順便查的其他 PR 的 CI rollup（見 `build_timeline_query`）。
+    pub ci_rows: Vec<(u64, Option<CheckState>)>,
 }
 
 /// PR preview 的「review：X / done：Y」。
@@ -765,6 +798,18 @@ const THREADS_PAGE_SIZE: usize = 100;
 /// 的總留言數，回覆數 = `totalCount - 1`。
 const REVIEW_THREADS_SELECTION: &str = r#"pageInfo { hasNextPage endCursor }
     nodes { isResolved comments(first:100) { totalCount nodes { id state author { login } } } }"#;
+
+/// 列表上色用的 head commit CI rollup，PR 清單與順便更新的 alias 共用。
+const ROLLUP_STATE_FRAGMENT: &str =
+    "commits(last:1) { nodes { commit { statusCheckRollup { state } } } }";
+
+/// 每個 PR 一個 `p{n}` alias，併進同一個 `repository` 區塊。
+fn pr_aliases(numbers: &[u64], fragment: &str) -> String {
+    numbers
+        .iter()
+        .map(|n| format!("p{n}: pullRequest(number:{n}) {{ number {fragment} }}\n"))
+        .collect()
+}
 
 /// 每筆 context 要取的欄位，首頁與續頁查詢共用，不會漂移。
 const CHECK_CONTEXT_NODES: &str = r#"__typename
@@ -833,7 +878,10 @@ fn build_review_threads_query() -> String {
 /// CI（`commits(last:1)`）只有首頁要：`first_page` 為假時省略，載入更多不必
 /// 每次重抓一遍最多 100 筆 check。分岔一樣綁在 `PullRequest` arm 裡，不會
 /// 產生「Issue 帶 CI」這種會被整個退回的組合。
-fn build_timeline_query(kind: GhItemKind, first_page: bool) -> String {
+///
+/// `ci_rows` 是順便更新列表顏色的 PR 編號，各以一個 alias 併進同一個請求。
+fn build_timeline_query(kind: GhItemKind, first_page: bool, ci_rows: &[u64]) -> String {
+    let aliases = pr_aliases(ci_rows, ROLLUP_STATE_FRAGMENT);
     let (item_field, item_types, pr_only_fields, pr_fragments) = match kind {
         GhItemKind::Issue => ("issue", "ISSUE_COMMENT", String::new(), ""),
         GhItemKind::PullRequest => (
@@ -881,6 +929,7 @@ fn build_timeline_query(kind: GhItemKind, first_page: bool) -> String {
                         }}
                     }}
                 }}
+                {aliases}
             }}
         }}"#
     )
@@ -891,9 +940,10 @@ pub fn get_timeline(
     number: u64,
     kind: GhItemKind,
     after: Option<&str>,
+    ci_rows: &[u64],
 ) -> Result<GhTimelinePage, String> {
     let (owner, name) = fetch_repo_name_with_owner(path)?;
-    let query = build_timeline_query(kind, after.is_none());
+    let query = build_timeline_query(kind, after.is_none(), ci_rows);
     let owner_f = format!("owner={owner}");
     let name_f = format!("name={name}");
     let number_f = format!("number={number}");
@@ -943,9 +993,10 @@ fn parse_timeline_graphql(
     mut fetch_more: impl FnMut(Target<'_>, &str) -> Result<String, String>,
 ) -> Result<GhTimelinePage, String> {
     let resp: GqlTimelineResp = parse_json(json)?;
+    let repo = resp.data.repository;
     let container = match kind {
-        GhItemKind::Issue => resp.data.repository.issue,
-        GhItemKind::PullRequest => resp.data.repository.pull_request,
+        GhItemKind::Issue => repo.issue,
+        GhItemKind::PullRequest => repo.pull_request,
     };
     let Some(container) = container else {
         return Ok(GhTimelinePage::default());
@@ -977,6 +1028,12 @@ fn parse_timeline_graphql(
         mergeable: container.mergeable.as_deref().and_then(Mergeable::from_api),
         ci_checks,
         review_summary,
+        ci_rows: repo
+            .rows
+            .into_values()
+            .flatten()
+            .map(|row| (row.number, rollup_state(&row.commits)))
+            .collect(),
     })
 }
 
@@ -1017,6 +1074,9 @@ struct GqlTimelineRepo {
     issue: Option<GqlTimelineContainer>,
     #[serde(default)]
     pull_request: Option<GqlTimelineContainer>,
+    /// `p{n}` alias 的列，查不到的 PR 是 null。
+    #[serde(flatten)]
+    rows: FxHashMap<String, Option<GqlCiPr>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1180,6 +1240,9 @@ struct GqlHeadCommitInner {
 }
 #[derive(Deserialize)]
 struct GqlRollupContexts {
+    /// 只有 `ROLLUP_STATE_FRAGMENT` 查這個欄位。
+    #[serde(default)]
+    state: String,
     /// 首頁與續頁共用：contexts 是分頁的 connection，`nodes` 是含重複的原始筆數。
     #[serde(default)]
     contexts: GqlConnection<GqlCheckContext>,
@@ -1190,6 +1253,13 @@ struct GqlContextsRepo {
     /// oid 不存在（或不是 Commit）時是 null；續頁沒查 `oid`，會是 `""`。
     #[serde(default)]
     object: Option<GqlHeadCommitInner>,
+}
+
+/// head commit 的 rollup 狀態。GitHub 在有任何 check 失敗時就回 `FAILURE`，
+/// 即使其他 check 還在跑。
+fn rollup_state(commits: &GqlConnection<GqlHeadCommit>) -> Option<CheckState> {
+    let rollup = commits.nodes.first()?.commit.status_check_rollup.as_ref()?;
+    status_context_state(&rollup.state)
 }
 
 /// 首頁 contexts 加上追頁，回傳 head commit 全部的原始 context。
@@ -1567,14 +1637,10 @@ pub fn load_ci(path: &Path, cache: &[CiEntry], observing: &[u64]) -> Result<Vec<
 }
 
 /// 每批查詢最多幾個 PR（alias 數量與回應大小的折衷）。
-const CI_BATCH_SIZE: usize = 20;
+pub const CI_BATCH_SIZE: usize = 20;
 
 fn build_ci_query(numbers: &[u64]) -> String {
-    let fragment = head_commit_ci_fragment();
-    let aliases: String = numbers
-        .iter()
-        .map(|n| format!("p{n}: pullRequest(number:{n}) {{ number {fragment} }}\n"))
-        .collect();
+    let aliases = pr_aliases(numbers, &head_commit_ci_fragment());
     format!(
         r#"query($owner:String!,$name:String!){{
             repository(owner:$owner,name:$name){{ {aliases} }}
@@ -2610,7 +2676,7 @@ mod tests {
     #[test]
     fn timeline_query_omits_pr_only_pieces_for_issues() {
         for first_page in [true, false] {
-            let q = build_timeline_query(GhItemKind::Issue, first_page);
+            let q = build_timeline_query(GhItemKind::Issue, first_page, &[]);
             assert!(q.contains("issue(number:$number)"));
             assert!(!q.contains("PullRequestCommit"));
             assert!(!q.contains("PULL_REQUEST_COMMIT"));
@@ -2621,7 +2687,7 @@ mod tests {
             assert!(!q.contains("commits(last:1)"));
         }
 
-        let q = build_timeline_query(GhItemKind::PullRequest, true);
+        let q = build_timeline_query(GhItemKind::PullRequest, true, &[]);
         assert!(q.contains("pullRequest(number:$number)"));
         assert!(q.contains("PullRequestCommit"));
         assert!(q.contains("PULL_REQUEST_COMMIT"));
@@ -2637,14 +2703,14 @@ mod tests {
     /// 每頁都要（resolved 回填靠它）。
     #[test]
     fn timeline_query_carries_ci_only_on_the_first_page() {
-        let first = build_timeline_query(GhItemKind::PullRequest, true);
+        let first = build_timeline_query(GhItemKind::PullRequest, true, &[]);
         assert!(first.contains("commit { oid statusCheckRollup"));
         assert!(first.contains(&format!("contexts(first:{CONTEXTS_PAGE_SIZE})")));
         assert!(first.contains(&head_commit_ci_fragment()));
         assert!(first.contains("app { slug }"));
         assert!(first.contains("databaseId event workflow { name }"));
 
-        let more = build_timeline_query(GhItemKind::PullRequest, false);
+        let more = build_timeline_query(GhItemKind::PullRequest, false, &[]);
         assert!(!more.contains("commits(last:1)"));
         assert!(!more.contains("contexts("));
         assert!(more.contains("reviewThreads"));
@@ -2660,7 +2726,9 @@ mod tests {
         assert!(q.contains("object(oid:$oid)"));
         assert!(q.contains("after:$after"));
         assert!(q.contains(CHECK_CONTEXT_NODES));
-        assert!(build_timeline_query(GhItemKind::PullRequest, true).contains(CHECK_CONTEXT_NODES));
+        assert!(
+            build_timeline_query(GhItemKind::PullRequest, true, &[]).contains(CHECK_CONTEXT_NODES)
+        );
     }
 
     /// resolved 回填每頁都要（載入更多的頁面也有自己的 review 留言），
@@ -2668,7 +2736,7 @@ mod tests {
     #[test]
     fn review_threads_query_shares_the_selection_with_every_pr_page() {
         for first_page in [true, false] {
-            let q = build_timeline_query(GhItemKind::PullRequest, first_page);
+            let q = build_timeline_query(GhItemKind::PullRequest, first_page, &[]);
             assert!(
                 q.contains(REVIEW_THREADS_SELECTION),
                 "first_page={first_page}"
@@ -4088,5 +4156,65 @@ mod tests {
         assert!(q.contains("p3: pullRequest(number:3)"));
         assert!(q.contains("p7: pullRequest(number:7)"));
         assert_eq!(q.matches(CHECK_CONTEXT_NODES).count(), 2);
+    }
+
+    fn pr_list_json(rollup: &str) -> String {
+        format!(
+            r#"{{"data":{{"repository":{{"pullRequests":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{{
+                "number":1,"title":"t","state":"OPEN","headRefName":"a","headRefOid":"b",
+                "baseRefName":"main","isDraft":false,"isCrossRepository":false,
+                "labels":{{"nodes":[]}},"closingIssuesReferences":{{"nodes":[]}},
+                "additions":0,"deletions":0,
+                "commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{rollup}}}}}]}}
+            }}]}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn pr_list_maps_rollup_state_to_ci() {
+        use CheckState::{Failed, Passed, Pending};
+        for (rollup, expected) in [
+            (r#"{"state":"SUCCESS"}"#, Some(Passed)),
+            (r#"{"state":"FAILURE"}"#, Some(Failed)),
+            (r#"{"state":"ERROR"}"#, Some(Failed)),
+            (r#"{"state":"PENDING"}"#, Some(Pending)),
+            (r#"{"state":"EXPECTED"}"#, Some(Pending)),
+            ("null", None),
+        ] {
+            let page = parse_prs_graphql(&pr_list_json(rollup)).unwrap();
+            assert_eq!(page.items[0].ci, expected, "{rollup}");
+        }
+    }
+
+    #[test]
+    fn failed_pr_list_query_keeps_complete_data() {
+        let err = || Some("gh failed".to_string());
+        let page = parse_prs_response(&pr_list_json("null"), err()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        for json in ["", r#"{"errors":[{"message":"x"}]}"#] {
+            assert!(matches!(parse_prs_response(json, err()), Err(e) if e == "gh failed"));
+        }
+    }
+
+    #[test]
+    fn timeline_query_adds_one_alias_per_ci_row() {
+        let without = build_timeline_query(GhItemKind::PullRequest, true, &[]);
+        assert!(!without.contains(": pullRequest("));
+        let with = build_timeline_query(GhItemKind::PullRequest, true, &[3, 7]);
+        assert!(with.contains("p3: pullRequest(number:3)"));
+        assert!(with.contains("p7: pullRequest(number:7)"));
+    }
+
+    #[test]
+    fn timeline_response_yields_ci_rows_apart_from_the_item() {
+        let json = r#"{"data":{"repository":{
+            "pullRequest":{"mergeable":"MERGEABLE","timelineItems":{"pageInfo":{"hasNextPage":false},"nodes":[]}},
+            "p3":{"number":3,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}},
+            "p9":null
+        }}}"#;
+        let page =
+            parse_timeline_graphql(json, GhItemKind::PullRequest, |_, _| unreachable!()).unwrap();
+        assert_eq!(page.ci_rows, vec![(3, Some(CheckState::Failed))]);
+        assert_eq!(page.mergeable, Some(Mergeable::Mergeable));
     }
 }

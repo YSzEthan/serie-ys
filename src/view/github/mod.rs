@@ -13,14 +13,15 @@ use std::{
 };
 
 use ratatui::{layout::Rect, style::Color, text::Line};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tui_input::Input;
 
 use crate::{
     event::{AppEvent, Sender, UserEvent},
     github::{
-        CheckboxItem, CiEntry, CiState, GhBranch, GhIssue, GhItemKind, GhPullRequest,
+        CheckState, CheckboxItem, CiEntry, CiState, GhBranch, GhIssue, GhItemKind, GhPullRequest,
         GhTimelinePage, GitHubData, PrDraftAction, RerunScope, StateAction, StateFilter,
+        CI_BATCH_SIZE,
     },
     view::View,
     widget::{h, HintSpec},
@@ -30,6 +31,11 @@ use event::next_author;
 use preview::{PreviewCache, PreviewInput, SelectedItem, SelectedItemExtra};
 pub(crate) use timeline::DiffStatThresholds;
 use timeline::{TimelineEntry, TimelineLoad};
+
+/// 列表上顯示黃色、值得重抓的 PR。
+fn is_open_pending(pr: &GhPullRequest) -> bool {
+    pr.state == "OPEN" && pr.ci == Some(CheckState::Pending)
+}
 
 const PREFETCH_THRESHOLD: usize = 5;
 const TIMELINE_LOAD_MORE_THRESHOLD: usize = 5;
@@ -479,6 +485,12 @@ impl<'a> GitHubView<'a> {
         issues_next_cursor: Option<String>,
         prs_next_cursor: Option<String>,
     ) {
+        // CI 顏色變了不算清單變了，先寫進舊清單，才不會因此重置捲動與 timeline 快取
+        for pr in &mut self.pull_requests {
+            if let Some(new) = pull_requests.iter().find(|p| p.number == pr.number) {
+                pr.ci = new.ci;
+            }
+        }
         if self.issues == issues && self.pull_requests == pull_requests {
             self.issues_next_cursor = issues_next_cursor;
             self.prs_next_cursor = prs_next_cursor;
@@ -850,19 +862,64 @@ impl<'a> GitHubView<'a> {
         let Some((number, kind)) = self.selected_number_and_kind() else {
             return;
         };
+        let pending = self.is_ci_pending(number, kind);
         let entry = self.timeline.entry((kind, number)).or_default();
-        if matches!(entry.state, TimelineLoad::NotRequested) {
-            entry.state = TimelineLoad::Loading;
-            self.tx.send(AppEvent::LoadGitHubTimeline {
-                number,
-                kind,
-                after: None,
-            });
+        match entry.state {
+            TimelineLoad::NotRequested => {
+                entry.state = TimelineLoad::Loading;
+                self.send_timeline_first_page(number, kind);
+            }
+            // CI 還在跑的 PR 切回來時重抓，黃色才會變
+            TimelineLoad::Loaded if pending => {
+                self.refresh_selected_timeline();
+            }
+            TimelineLoad::Loading | TimelineLoad::Loaded | TimelineLoad::Error(_) => {}
         }
     }
 
+    fn send_timeline_first_page(&self, number: u64, kind: GhItemKind) {
+        let ci_rows = match kind {
+            GhItemKind::Issue => Vec::new(),
+            GhItemKind::PullRequest => self.ci_rows_to_refresh(),
+        };
+        self.tx.send(AppEvent::LoadGitHubTimeline {
+            number,
+            kind,
+            after: None,
+            ci_rows,
+        });
+    }
+
+    fn is_ci_pending(&self, number: u64, kind: GhItemKind) -> bool {
+        kind == GhItemKind::PullRequest
+            && self
+                .pull_requests
+                .iter()
+                .any(|p| p.number == number && is_open_pending(p))
+    }
+
+    /// 抓 PR timeline 時順便更新顏色的編號：選取的 PR 加上已載入的黃色列，
+    /// 離游標近的優先，被篩選隱藏的排最後，最多 [`CI_BATCH_SIZE`] 個。
+    fn ci_rows_to_refresh(&self) -> Vec<u64> {
+        let mut visible: Vec<usize> = (0..self.current_list_len()).collect();
+        visible.sort_by_key(|&v| v.abs_diff(self.selected_index));
+        let selected = self.actual_index(self.selected_index);
+        let visible = visible.into_iter().map(|v| self.actual_index(v));
+        let mut seen = FxHashSet::default();
+        // 隱藏列靠「整份清單接在後面 + `seen` 去重」取得，不必另外算差集
+        visible
+            .chain(0..self.pull_requests.len())
+            .filter_map(|i| {
+                let pr = self.pull_requests.get(i)?;
+                (i == selected || is_open_pending(pr)).then_some(pr.number)
+            })
+            .filter(|&n| seen.insert(n))
+            .take(CI_BATCH_SIZE)
+            .collect()
+    }
+
     /// 只重抓目前選取項目的 timeline（含 commit CI 狀態），供 `update_data`
-    /// 在清單沒變時呼叫。`state` 全程停在 `Loaded`（除非還沒載入過），
+    /// 在清單沒變時、以及切回 CI 還在跑的 PR 時呼叫。`state` 全程停在 `Loaded`（除非還沒載入過），
     /// `items` 保持原樣直到新資料落地才在 `append_timeline_items` 原地
     /// 替換——沒有 remove/clear，不會有中繼的空畫面，捲動位置也不受影響。
     fn refresh_selected_timeline(&mut self) {
@@ -884,11 +941,7 @@ impl<'a> GitHubView<'a> {
             // 已有內容（Loaded 或 Error）：畫面留著舊內容，state 刻意不動
             TimelineLoad::Loaded | TimelineLoad::Error(_) => entry.refreshing = true,
         }
-        self.tx.send(AppEvent::LoadGitHubTimeline {
-            number,
-            kind,
-            after: None,
-        });
+        self.send_timeline_first_page(number, kind);
     }
 
     fn maybe_load_more_timeline(&mut self) {
@@ -920,6 +973,7 @@ impl<'a> GitHubView<'a> {
             number,
             kind,
             after: cursor,
+            ci_rows: Vec::new(),
         });
     }
 
@@ -948,6 +1002,15 @@ impl<'a> GitHubView<'a> {
         } else {
             None
         };
+
+        // 只寫顏色：draft、狀態等欄位若用晚到的回應覆蓋，會蓋掉剛切換的結果
+        for &(row_number, ci) in &page.ci_rows {
+            for pr in self.pull_requests.iter_mut() {
+                if pr.number == row_number {
+                    pr.ci = ci;
+                }
+            }
+        }
 
         let entry = self.timeline.entry((kind, number)).or_default();
         let before = leading_start
@@ -1188,6 +1251,7 @@ impl<'a> GitHubView<'a> {
             updated_at: String::new(),
             linked_issues,
             diff_stat: DiffStat::default(),
+            ci: None,
         };
 
         let data = GitHubData {
@@ -1785,6 +1849,7 @@ mod tests {
             updated_at: String::new(),
             linked_issues: Vec::new(),
             diff_stat: DiffStat::default(),
+            ci: None,
         };
 
         let (tx, rx) = Sender::channel_for_test();
@@ -1881,6 +1946,7 @@ mod tests {
             mergeable: None,
             ci_checks: Vec::new(),
             review_summary: ReviewSummary::default(),
+            ci_rows: Vec::new(),
         }
     }
 
@@ -2434,6 +2500,7 @@ mod tests {
                     number: 1,
                     kind: GhItemKind::PullRequest,
                     after: None,
+                    ..
                 }
             )),
             "got: {events:?}"
@@ -4802,6 +4869,7 @@ mod tests {
             updated_at: String::new(),
             linked_issues: Vec::new(),
             diff_stat: crate::github::DiffStat::default(),
+            ci: None,
         }
     }
 
@@ -5423,5 +5491,140 @@ mod tests {
             "{:?}",
             view.click_hits
         );
+    }
+
+    // ── PR 列表 CI 顏色（#277）────────────────────────────────────────
+
+    fn ci_prs_view(
+        prs: Vec<GhPullRequest>,
+    ) -> (GitHubView<'static>, std::sync::mpsc::Receiver<AppEvent>) {
+        let (tx, rx) = Sender::channel_for_test();
+        let data = GitHubData {
+            pull_requests: prs,
+            ..Default::default()
+        };
+        let mut view = GitHubView::new(View::Default, data, tx);
+        view.active_tab = GitHubTab::PullRequests;
+        (view, rx)
+    }
+
+    fn pr_with_ci(number: u64, ci: CheckState) -> GhPullRequest {
+        GhPullRequest {
+            ci: Some(ci),
+            ..pr_by(number, "alice", "t")
+        }
+    }
+
+    fn sent_ci_rows(rx: &std::sync::mpsc::Receiver<AppEvent>) -> Vec<Vec<u64>> {
+        rx.try_iter()
+            .filter_map(|e| match e {
+                AppEvent::LoadGitHubTimeline { ci_rows, .. } => Some(ci_rows),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ci_rows_prefer_rows_near_the_cursor_and_cap_at_the_batch_size() {
+        let prs = (0..60)
+            .map(|n| pr_with_ci(n, CheckState::Pending))
+            .collect();
+        let (mut view, _rx) = ci_prs_view(prs);
+        view.selected_index = 40;
+        let rows = view.ci_rows_to_refresh();
+        assert_eq!(rows.len(), CI_BATCH_SIZE);
+        assert_eq!(rows[0], 40);
+        assert!(rows.iter().all(|&n| (30..=50).contains(&n)), "{rows:?}");
+    }
+
+    #[test]
+    fn ci_rows_include_filtered_out_pending_rows_last() {
+        let mut hidden = pr_with_ci(1, CheckState::Pending);
+        hidden.author.login = "bob".to_string();
+        let mut merged = pr_with_ci(3, CheckState::Pending);
+        merged.state = "MERGED".to_string();
+        let (mut view, _rx) = ci_prs_view(vec![
+            hidden,
+            pr_with_ci(2, CheckState::Passed),
+            merged,
+            pr_with_ci(4, CheckState::Pending),
+        ]);
+        view.prs_author = Some("alice".to_string());
+        view.rebuild_filtered_indices();
+        // 選取的是篩選後第一列 (#2)：它雖是綠色也要帶上
+        assert_eq!(view.ci_rows_to_refresh(), vec![2, 4, 1]);
+    }
+
+    #[test]
+    fn reselecting_refetches_only_pending_prs() {
+        for (ci, expected) in [
+            (CheckState::Pending, 1),
+            (CheckState::Passed, 0),
+            (CheckState::Failed, 0),
+        ] {
+            let (mut view, rx) = ci_prs_view(vec![pr_with_ci(1, ci)]);
+            view.append_timeline_items(
+                1,
+                GhItemKind::PullRequest,
+                None,
+                timeline_page(Vec::new(), None),
+            );
+            view.request_timeline_for_selected();
+            // 在飛時再切回來不重複送
+            view.request_timeline_for_selected();
+            assert_eq!(sent_ci_rows(&rx).len(), expected, "{ci:?}");
+        }
+    }
+
+    #[test]
+    fn timeline_response_updates_only_ci_of_listed_rows() {
+        let (mut view, _rx) = ci_prs_view(vec![
+            pr_with_ci(1, CheckState::Pending),
+            pr_with_ci(2, CheckState::Pending),
+        ]);
+        view.set_pr_draft_flag(2, true);
+        view.preview_offset = 3;
+        view.append_timeline_items(
+            1,
+            GhItemKind::PullRequest,
+            None,
+            GhTimelinePage {
+                ci_rows: vec![(2, Some(CheckState::Passed))],
+                ..timeline_page(Vec::new(), None)
+            },
+        );
+        assert_eq!(view.pull_requests[1].ci, Some(CheckState::Passed));
+        assert!(view.pull_requests[1].is_draft);
+        assert_eq!(view.pull_requests[0].ci, Some(CheckState::Pending));
+        assert_eq!(view.preview_offset, 3);
+    }
+
+    #[test]
+    fn refresh_with_only_ci_changes_keeps_position_and_timeline() {
+        let (mut view, _rx) = ci_prs_view(vec![pr_with_ci(1, CheckState::Pending)]);
+        view.append_timeline_items(
+            1,
+            GhItemKind::PullRequest,
+            None,
+            timeline_page(vec![timeline_commit("aaaaaaa", "PENDING")], None),
+        );
+        view.preview_offset = 3;
+        view.update_data(
+            Vec::new(),
+            vec![pr_with_ci(1, CheckState::Passed)],
+            None,
+            None,
+        );
+        assert_eq!(view.pull_requests[0].ci, Some(CheckState::Passed));
+        assert_eq!(view.preview_offset, 3);
+        assert_eq!(view.timeline[&(GhItemKind::PullRequest, 1)].items.len(), 1);
+
+        let mut renamed = pr_with_ci(1, CheckState::Failed);
+        renamed.title = "new".to_string();
+        view.update_data(Vec::new(), vec![renamed], None, None);
+        assert_eq!(view.preview_offset, 0);
+        assert!(view.timeline[&(GhItemKind::PullRequest, 1)]
+            .items
+            .is_empty());
     }
 }
