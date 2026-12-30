@@ -1,7 +1,7 @@
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::Path;
 use std::process::Command;
-use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rust_i18n::t;
@@ -221,7 +221,7 @@ pub struct GitHubData {
 
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn run_gh(path: &Path, args: &[&str]) -> Result<String, String> {
+fn run_gh<S: AsRef<OsStr>>(path: &Path, args: &[S]) -> Result<String, String> {
     let (stdout, failure) = run_gh_partial(path, args)?;
     match failure {
         Some(e) => Err(e),
@@ -231,7 +231,10 @@ fn run_gh(path: &Path, args: &[&str]) -> Result<String, String> {
 
 /// 同 [`run_gh`]，但指令失敗時仍交出 stdout：GraphQL 回應帶 `errors` 時 `gh`
 /// 以非零碼結束，`data` 卻可能是完整的。第二個值是失敗訊息。
-fn run_gh_partial(path: &Path, args: &[&str]) -> Result<(String, Option<String>), String> {
+fn run_gh_partial<S: AsRef<OsStr>>(
+    path: &Path,
+    args: &[S],
+) -> Result<(String, Option<String>), String> {
     let mut cmd = Command::new("gh");
     cmd.args(args).current_dir(path);
 
@@ -255,7 +258,6 @@ pub fn list_issues(
     state: &str,
     after: Option<&str>,
 ) -> Result<GhPage<GhIssue>, String> {
-    let (owner, name) = fetch_repo_name_with_owner(path)?;
     let states = match state {
         "open" => "[OPEN]",
         "closed" => "[CLOSED]",
@@ -277,69 +279,45 @@ pub fn list_issues(
             }}
         }}"#
     );
-    let owner_f = format!("owner={owner}");
-    let name_f = format!("name={name}");
-    let query_f = format!("query={query}");
-    let mut args = vec![
-        "api", "graphql", "-F", &owner_f, "-F", &name_f, "-f", &query_f,
-    ];
-    let after_f;
-    if let Some(cursor) = after {
-        after_f = format!("after={cursor}");
-        args.push("-f");
-        args.push(&after_f);
-    }
-    let json = run_gh(path, &args)?;
+    let json = run_graphql(path, &query, &after_var(after))?;
     parse_issues_graphql(&json)
 }
 
-/// key 是 repo path，value 是 `(owner, name)`。只快取成功結果——第一次
-/// 因為沒網路失敗時不能把失敗記起來，否則這個 process 之後再也不會重試。
-///
-/// 用 map 而不是 `OnceLock`：實務上這個 process 只服務一個 repo
-/// （`lib.rs` 只 `Repository::load` 一次），但 `path` 是這個函式的參數，
-/// 用 `OnceLock` 等於對簽名說謊——哪天真的有第二個 path 進來會安靜地
-/// 回錯的值。
-static REPO_NAME_CACHE: LazyLock<Mutex<FxHashMap<PathBuf, (String, String)>>> =
-    LazyLock::new(|| Mutex::new(FxHashMap::default()));
-
-/// 不用 `expect`：快取不需要 poisoning 語意，毒化了照樣可以用。用
-/// `expect` 的話，任何一次 panic 都會讓這個 process 之後每一次 GitHub
-/// 呼叫都 panic，GitHub 功能永久壞掉還看起來像網路問題。
-fn repo_name_cache() -> MutexGuard<'static, FxHashMap<PathBuf, (String, String)>> {
-    REPO_NAME_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+/// GraphQL 查詢裡 owner／name 以外的變數。
+enum GqlVar<'a> {
+    /// 一律 `-f`：`-F` 會把 `123`／`true`／`null` 轉成非字串型別，oid 與游標
+    /// 都可能長成那樣。
+    Str(&'a str, &'a str),
+    Int(&'a str, u64),
 }
 
-/// **絕不持鎖橫跨 `run_gh`**：`run_gh` 現在最長會跑滿 `GH_TIMEOUT`
-/// （20 秒），持鎖跑它的話網路死掉時第二個 caller 要先等 20 秒拿鎖、
-/// 再跑自己的 20 秒，最壞情況直接翻倍——這個函式存在的目的就是不讓
-/// 等待時間被放大。代價：process 生命週期內最多一次多餘的
-/// `gh repo view`；快取在 process 生命週期內不失效（中途改 base repo
-/// 要重啟才生效，罕見動作，可接受）。
-fn fetch_repo_name_with_owner(path: &Path) -> Result<(String, String), String> {
-    if let Some(hit) = repo_name_cache().get(path) {
-        return Ok(hit.clone());
+/// `gh api graphql` 的參數。owner／name 交給 gh 的 `{owner}`／`{repo}`
+/// placeholder（只有 `-F` 會展開），跟 `gh pr`、`gh issue` 解析到同一個 repo。
+fn graphql_args(query: &str, vars: &[GqlVar<'_>]) -> Vec<String> {
+    let mut args = ["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}"]
+        .map(String::from)
+        .to_vec();
+    for var in vars {
+        let (flag, field) = match var {
+            GqlVar::Str(key, value) => ("-f", format!("{key}={value}")),
+            GqlVar::Int(key, value) => ("-F", format!("{key}={value}")),
+        };
+        args.extend([flag.to_string(), field]);
     }
+    args.extend(["-f".to_string(), format!("query={query}")]);
+    args
+}
 
-    let out = run_gh(
-        path,
-        &[
-            "repo",
-            "view",
-            "--json",
-            "nameWithOwner",
-            "--jq",
-            ".nameWithOwner",
-        ],
-    )?;
-    let s = out.trim();
-    let (owner, name) = s
-        .split_once('/')
-        .ok_or_else(|| t!("github.error.unexpected_repo", value = s).into_owned())?;
-    let entry = (owner.to_string(), name.to_string());
+fn run_graphql(path: &Path, query: &str, vars: &[GqlVar<'_>]) -> Result<String, String> {
+    run_gh(path, &graphql_args(query, vars))
+}
 
-    repo_name_cache().insert(path.to_path_buf(), entry.clone());
-    Ok(entry)
+/// 分頁查詢的 `after` 變數；首頁沒有。
+fn after_var(cursor: Option<&str>) -> Vec<GqlVar<'_>> {
+    cursor
+        .map(|c| GqlVar::Str("after", c))
+        .into_iter()
+        .collect()
 }
 
 /// 解析 gh GraphQL 回傳的 JSON；失敗統一包成 `github.error.json_parse`。
@@ -459,7 +437,6 @@ pub fn list_pull_requests(
     state: &str,
     after: Option<&str>,
 ) -> Result<GhPage<GhPullRequest>, String> {
-    let (owner, name) = fetch_repo_name_with_owner(path)?;
     let states = match state {
         "open" => "[OPEN]",
         "closed" => "[CLOSED, MERGED]",
@@ -483,19 +460,7 @@ pub fn list_pull_requests(
             }}
         }}"#
     );
-    let owner_f = format!("owner={owner}");
-    let name_f = format!("name={name}");
-    let query_f = format!("query={query}");
-    let mut args = vec![
-        "api", "graphql", "-F", &owner_f, "-F", &name_f, "-f", &query_f,
-    ];
-    let after_f;
-    if let Some(cursor) = after {
-        after_f = format!("after={cursor}");
-        args.push("-f");
-        args.push(&after_f);
-    }
-    let (json, failure) = run_gh_partial(path, &args)?;
+    let (json, failure) = run_gh_partial(path, &graphql_args(&query, &after_var(after)))?;
     parse_prs_response(&json, failure)
 }
 
@@ -942,38 +907,24 @@ pub fn get_timeline(
     after: Option<&str>,
     ci_rows: &[u64],
 ) -> Result<GhTimelinePage, String> {
-    let (owner, name) = fetch_repo_name_with_owner(path)?;
     let query = build_timeline_query(kind, after.is_none(), ci_rows);
-    let owner_f = format!("owner={owner}");
-    let name_f = format!("name={name}");
-    let number_f = format!("number={number}");
-    let query_f = format!("query={query}");
-    let mut args = vec![
-        "api", "graphql", "-F", &owner_f, "-F", &name_f, "-F", &number_f, "-f", &query_f,
-    ];
-    let after_f;
-    if let Some(cursor) = after {
-        after_f = format!("after={cursor}");
-        args.push("-f");
-        args.push(&after_f);
-    }
-    let json = run_gh(path, &args)?;
-    // 續頁的 owner／name／oid／after 一律 `-f`：`-F` 會把純數字轉成整數，oid 有可能
-    // 全是數字。唯獨 threads 的 `$number:Int!` 需要整數，那個變數用 `-F`。
+    let mut vars = after_var(after);
+    vars.push(GqlVar::Int("number", number));
+    let json = run_graphql(path, &query, &vars)?;
     parse_timeline_graphql(&json, kind, |target, cursor| {
-        let (query, flag, var) = match target {
-            Target::Contexts { oid } => (build_contexts_query(), "-f", format!("oid={oid}")),
-            Target::ReviewThreads => (build_review_threads_query(), "-F", number_f.clone()),
-        };
-        let query_f = format!("query={query}");
-        let cursor_f = format!("after={cursor}");
-        run_gh(
-            path,
-            &[
-                "api", "graphql", "-f", &owner_f, "-f", &name_f, flag, &var, "-f", &cursor_f, "-f",
-                &query_f,
-            ],
-        )
+        let after = GqlVar::Str("after", cursor);
+        match target {
+            Target::Contexts { oid } => run_graphql(
+                path,
+                &build_contexts_query(),
+                &[GqlVar::Str("oid", oid), after],
+            ),
+            Target::ReviewThreads => run_graphql(
+                path,
+                &build_review_threads_query(),
+                &[GqlVar::Int("number", number), after],
+            ),
+        }
     })
 }
 
@@ -1684,31 +1635,17 @@ fn parse_ci_graphql(
 
 /// 抓指定 PR 的 head commit CI，每批最多 [`CI_BATCH_SIZE`] 個。
 pub fn fetch_pr_ci(path: &Path, numbers: &[u64]) -> Result<Vec<CiChecks>, String> {
-    let (owner, name) = fetch_repo_name_with_owner(path)?;
-    let owner_f = format!("owner={owner}");
-    let name_f = format!("name={name}");
     let mut all = Vec::new();
     for batch in numbers.chunks(CI_BATCH_SIZE) {
-        let query_f = format!("query={}", build_ci_query(batch));
-        let json = run_gh(
-            path,
-            &[
-                "api", "graphql", "-f", &owner_f, "-f", &name_f, "-f", &query_f,
-            ],
-        )?;
+        let json = run_graphql(path, &build_ci_query(batch), &[])?;
         all.extend(parse_ci_graphql(&json, |target, cursor| {
             let Target::Contexts { oid } = target else {
                 return Err(t!("github.error.commit_not_found", oid = "").into_owned());
             };
-            let oid_f = format!("oid={oid}");
-            let cursor_f = format!("after={cursor}");
-            let query_f = format!("query={}", build_contexts_query());
-            run_gh(
+            run_graphql(
                 path,
-                &[
-                    "api", "graphql", "-f", &owner_f, "-f", &name_f, "-f", &oid_f, "-f", &cursor_f,
-                    "-f", &query_f,
-                ],
+                &build_contexts_query(),
+                &[GqlVar::Str("oid", oid), GqlVar::Str("after", cursor)],
             )
         })?);
     }
@@ -2023,12 +1960,7 @@ fn parse_branches_graphql(json: &str) -> Result<GqlBranchesRepo, String> {
         .repository)
 }
 
-fn fetch_branch_page(
-    path: &Path,
-    owner: &str,
-    name: &str,
-    after: Option<&str>,
-) -> Result<GqlBranchesRepo, String> {
+fn fetch_branch_page(path: &Path, after: Option<&str>) -> Result<GqlBranchesRepo, String> {
     let query = r#"query($owner:String!,$name:String!,$after:String){
             repository(owner:$owner,name:$name){
                 url
@@ -2043,21 +1975,7 @@ fn fetch_branch_page(
                 }
             }
         }"#;
-    // 一律 `-f`（純字串）：`-F` 會把 `123`／`true`／`null` 轉成非字串型別，
-    // repo 叫這種名字時 `String!` 變數會被 GitHub 拒絕。
-    let owner_f = format!("owner={owner}");
-    let name_f = format!("name={name}");
-    let query_f = format!("query={query}");
-    let mut args = vec![
-        "api", "graphql", "-f", &owner_f, "-f", &name_f, "-f", &query_f,
-    ];
-    let after_f;
-    if let Some(cursor) = after {
-        after_f = format!("after={cursor}");
-        args.push("-f");
-        args.push(&after_f);
-    }
-    parse_branches_graphql(&run_gh(path, &args)?)
+    parse_branches_graphql(&run_graphql(path, query, &after_var(after))?)
 }
 
 /// 過濾（排除 default、有 OPEN PR、target 不是 commit）、依 committedDate 新到舊排序後
@@ -2111,12 +2029,11 @@ fn local_date(rfc3339: &str) -> String {
 /// 清單與「有沒有 OPEN PR」都以 GitHub 為準；行數是本機 `git diff`，本機沒有的
 /// commit（沒 fetch 到）`diff_stat` 為 `None`。
 pub fn list_unpr_branches(path: &Path) -> Result<(Vec<GhBranch>, bool), String> {
-    let (owner, name) = fetch_repo_name_with_owner(path)?;
     let GqlBranchesRepo {
         url,
         default_branch_ref,
         refs,
-    } = fetch_branch_page(path, &owner, &name, None)?;
+    } = fetch_branch_page(path, None)?;
     // 沒有 default branch 就不必白翻後面的頁
     let (default, default_oid) = default_branch_ref
         .and_then(|d| Some((d.name, d.target?.oid)))
@@ -2125,7 +2042,7 @@ pub fn list_unpr_branches(path: &Path) -> Result<(Vec<GhBranch>, bool), String> 
     let mut next = refs.page_info.next_cursor();
     for _ in 1..BRANCH_PAGE_LIMIT {
         let Some(cursor) = next else { break };
-        let page = fetch_branch_page(path, &owner, &name, Some(&cursor))?.refs;
+        let page = fetch_branch_page(path, Some(&cursor))?.refs;
         nodes.extend(page.nodes);
         next = page.page_info.next_cursor();
     }
@@ -2202,23 +2119,48 @@ fn branch_line_stats(
     Ok(stats)
 }
 
-pub fn merge_pr(path: &Path, number: u64, method: &str) -> Result<(), String> {
-    run_gh(path, &["pr", "merge", &number.to_string(), method])?;
+/// 以 PR url 指定目標，跟 [`delete_remote_branch`] 保證是同一個 repo——只給編號
+/// 的話由 gh 當下解析 repo，期間 `gh repo set-default` 就會 merge 到別處。
+pub fn merge_pr(path: &Path, url: &str, method: &str) -> Result<(), String> {
+    // 空字串交給 `gh pr merge` 會變成「merge 目前分支的 PR」，先擋掉
+    parse_pr_url(url)?;
+    run_gh(path, &["pr", "merge", url, method])?;
     Ok(())
 }
 
-/// 只刪遠端的 head branch，不動本地。owner/repo 走 `fetch_repo_name_with_owner`
-/// 而非 gh 的 `{owner}/{repo}` placeholder——列表也是走這個函式解析 repo，
-/// 兩套機制解析同一件事就有機會給出不同答案（快取在 process 生命週期內不失效，
-/// 期間若有人 `gh repo set-default`，就會列出 A repo 的 PR、卻刪到 B repo 的分支）。
-pub fn delete_remote_branch(path: &Path, head_ref: &str) -> Result<(), String> {
-    let (owner, name) = fetch_repo_name_with_owner(path)?;
-    let endpoint = ref_delete_endpoint(&owner, &name, head_ref);
-    match run_gh(path, &["api", "-X", "DELETE", &endpoint]) {
+/// 只刪遠端的 head branch，不動本地。repo 取自 PR 自己的 url。
+pub fn delete_remote_branch(path: &Path, pr_url: &str, head_ref: &str) -> Result<(), String> {
+    let repo = parse_pr_url(pr_url)?;
+    let endpoint = ref_delete_endpoint(repo.owner, repo.name, head_ref);
+    match run_gh(
+        path,
+        &["api", "--hostname", repo.host, "-X", "DELETE", &endpoint],
+    ) {
         // repo 開了 auto-delete head branches 時 merge 當下遠端就沒了，不是失敗
         Err(e) if is_ref_missing_error(&e) => Ok(()),
         other => other.map(|_| ()),
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PrRepo<'a> {
+    host: &'a str,
+    owner: &'a str,
+    name: &'a str,
+}
+
+/// `https://<host>/<owner>/<name>/pull/<number>` → repo。
+fn parse_pr_url(url: &str) -> Result<PrRepo<'_>, String> {
+    let parse = || {
+        let (_, rest) = url.split_once("://")?;
+        let (repo, number) = rest.rsplit_once("/pull/")?;
+        number.parse::<u64>().ok()?;
+        let mut parts = repo.split('/');
+        let (host, owner, name) = (parts.next()?, parts.next()?, parts.next()?);
+        let complete = parts.next().is_none() && [host, owner, name].iter().all(|p| !p.is_empty());
+        complete.then_some(PrRepo { host, owner, name })
+    };
+    parse().ok_or_else(|| t!("github.error.bad_pr_url", url = url).into_owned())
 }
 
 fn ref_delete_endpoint(owner: &str, name: &str, head_ref: &str) -> String {
@@ -4216,5 +4158,51 @@ mod tests {
             parse_timeline_graphql(json, GhItemKind::PullRequest, |_, _| unreachable!()).unwrap();
         assert_eq!(page.ci_rows, vec![(3, Some(CheckState::Failed))]);
         assert_eq!(page.mergeable, Some(Mergeable::Mergeable));
+    }
+
+    #[test]
+    fn graphql_args_expand_repo_placeholders_and_keep_strings_raw() {
+        let args = graphql_args("Q", &[GqlVar::Str("oid", "123"), GqlVar::Int("number", 7)]);
+        assert_eq!(
+            args,
+            [
+                "api",
+                "graphql",
+                "-F",
+                "owner={owner}",
+                "-F",
+                "name={repo}",
+                "-f",
+                "oid=123",
+                "-F",
+                "number=7",
+                "-f",
+                "query=Q",
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_pr_url_reads_host_owner_and_name() {
+        for host in ["github.com", "ghe.example.com"] {
+            let url = format!("https://{host}/o/r/pull/12");
+            assert_eq!(
+                parse_pr_url(&url),
+                Ok(PrRepo {
+                    host,
+                    owner: "o",
+                    name: "r"
+                })
+            );
+        }
+        for url in [
+            "",
+            "o/r/pull/1",
+            "https://github.com/o/r",
+            "https://github.com/o/pull/1",
+            "https://github.com/o/r/pull/x",
+        ] {
+            assert!(parse_pr_url(url).is_err(), "{url}");
+        }
     }
 }

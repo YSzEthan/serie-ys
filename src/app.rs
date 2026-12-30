@@ -940,6 +940,7 @@ impl App<'_> {
                 }
                 AppEvent::OpenMergePrMethodPicker {
                     number,
+                    url,
                     head_ref,
                     head_ref_oid,
                     state,
@@ -960,6 +961,7 @@ impl App<'_> {
                         tracking_ref_to_delete(&live_refs, &head_ref, remote_deletable);
                     self.status_line_state.open_merge_pr_prompt(
                         number,
+                        url,
                         head_ref,
                         state,
                         remote_deletable,
@@ -1006,6 +1008,7 @@ impl App<'_> {
                 }
                 AppEvent::MergePrRequested {
                     number,
+                    url,
                     state,
                     method,
                     delete_local_branch,
@@ -1016,6 +1019,7 @@ impl App<'_> {
                         self.repository.path(),
                         self.ec,
                         number,
+                        url,
                         state,
                         method,
                         delete_local_branch,
@@ -2671,6 +2675,7 @@ fn spawn_merge_pr(
     repo: &Path,
     ec: &EventController,
     number: u64,
+    url: String,
     state: StateFilter,
     method: MergeMethod,
     delete_local_branch: Option<(String, bool)>,
@@ -2685,7 +2690,7 @@ fn spawn_merge_pr(
         message: t!("app.merge.pending", number = number).into_owned(),
     });
     std::thread::spawn(move || {
-        let result = merge_pr(&repo_path, number, method.as_flag());
+        let result = merge_pr(&repo_path, &url, method.as_flag());
         match result {
             Ok(()) => {
                 // 列表不必等刪分支——先送，讓 merge 完成立刻反映在畫面上。
@@ -2736,7 +2741,7 @@ fn spawn_merge_pr(
                     tx.send(AppEvent::ShowPendingOverlay {
                         message: t!("app.merge.deleting_remote").into_owned(),
                     });
-                    if let Err(e) = gh_delete_remote_branch(&repo_path, &head_ref) {
+                    if let Err(e) = gh_delete_remote_branch(&repo_path, &url, &head_ref) {
                         has_failure = true;
                         message.push_str(&t!(
                             "app.merge.remote_delete_failed",
