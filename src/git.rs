@@ -2262,6 +2262,8 @@ mod tests {
             // 比照 tests/mailmap.rs：擋掉開發者 global config 的 commit.gpgsign
             // 之類的設定，不然這個測試在他機器上會紅、在 CI 上才綠。
             .env("HOME", "/dev/null")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_CONFIG_GLOBAL")
             .env("GIT_AUTHOR_NAME", "A")
             .env("GIT_AUTHOR_EMAIL", "a@example.com")
             .env("GIT_COMMITTER_NAME", "A")

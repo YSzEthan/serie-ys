@@ -21,6 +21,8 @@ fn git(path: &Path, args: &[&str]) -> Output {
         // 比照 tests/graph.rs：開發者 global config 裡的 commit.gpgsign 或改寫訊息的
         // commit-msg hook 會讓這個測試在他機器上紅、在 CI 綠。
         .env("HOME", "/dev/null")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("GIT_CONFIG_GLOBAL")
         .output()
         .unwrap_or_else(|e| panic!("failed to run git {}: {e}", args.join(" ")));
     assert!(
