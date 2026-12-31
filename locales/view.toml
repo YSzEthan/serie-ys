@@ -264,6 +264,10 @@ en-US = " Force delete (-D)"
 zh-TW = "… 輸出過長，已在 %{max} 行截斷"
 en-US = "… Output too long, truncated at %{max} lines"
 
+[view.shell.no_number]
+zh-TW = "沒有選到 issue／PR，無法代入 {{number}}"
+en-US = "No issue/PR selected, cannot substitute {{number}}"
+
 [view.shell.running]
 zh-TW = "  執行中…"
 en-US = "  Running…"

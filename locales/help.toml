@@ -380,6 +380,10 @@ en-US = "Delete ref"
 zh-TW = "重新整理"
 en-US = "Refresh"
 
+[help.github.open_shell]
+zh-TW = "開啟 Shell（{{number}} = 選取的 issue／PR 編號）"
+en-US = "Open Shell ({{number}} = selected issue/PR number)"
+
 [help.github.open_help]
 zh-TW = "開啟說明"
 en-US = "Open help"

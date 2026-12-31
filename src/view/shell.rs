@@ -79,16 +79,33 @@ fn resolve(event: UserEvent, key: KeyEvent) -> ShellAction {
     }
 }
 
+/// GitHub view 的 shell 專用 marker：選取中的 issue／PR 編號。
+const GITHUB_NUMBER_MARKER: &str = "{{number}}";
+
+/// marker 代入的對象，開啟 shell 當下固定下來。不在執行時才回頭讀 `before`：
+/// shell 開著時背景資料仍會更新，選取可能換成別的項目，
+/// `gh pr close {{number}}` 就打錯對象。
+#[derive(Debug)]
+pub enum ShellTarget {
+    /// 從 commit 列表／Detail 開啟。
+    Commit {
+        /// `None` = 目前選取的是 Working changes（virtual row），沒有真正的
+        /// commit 可以代入 `{{target_hash}}` 系列 marker——`expand()` 只在指令
+        /// 真的含這些 marker 時才報錯，不含（`git status` 這類）照跑。
+        commit: Option<Box<Commit>>,
+        refs: Vec<Ref>,
+        /// 開啟 shell 當下標記的 commit，給 `{{marked_hash}}` 用。
+        marked_commit_hash: Option<CommitHash>,
+    },
+    /// 從 GitHub view 開啟。`None` = 沒有選到 issue／PR（Branches 分頁、
+    /// 搜尋零筆、清單還沒載入）。
+    GitHub { number: Option<u64> },
+}
+
 #[derive(Debug)]
 pub struct ShellView<'a> {
     before: View<'a>,
-    /// `None` = 目前選取的是 Working changes（virtual row），沒有真正的
-    /// commit 可以代入 `{{target_hash}}` 系列 marker——`run()` 只在指令
-    /// 真的含這些 marker 時才報錯，不含（`git status` 這類）照跑。
-    commit: Option<Commit>,
-    refs: Vec<Ref>,
-    /// 開啟 shell 當下標記的 commit，給 `{{marked_hash}}` 用。
-    marked_commit_hash: Option<CommitHash>,
+    target: ShellTarget,
     /// `{{area_width}}`／`{{area_height}}` marker 展開用的尺寸——每次
     /// `render()` 都會用當下的即時 `area` 覆寫，不是開啟命令列當下算好
     /// 存住的快照。這樣終端機 resize、或這個 view 因為 repo 變動被重建
@@ -128,18 +145,14 @@ pub struct ShellView<'a> {
 impl<'a> ShellView<'a> {
     pub fn new(
         before: View<'a>,
-        commit: Option<Commit>,
-        refs: Vec<Ref>,
-        marked_commit_hash: Option<CommitHash>,
+        target: ShellTarget,
         repo_path: PathBuf,
         ctx: Rc<AppContext>,
         tx: Sender,
     ) -> ShellView<'a> {
         ShellView {
             before,
-            commit,
-            refs,
-            marked_commit_hash,
+            target,
             // 第一次 `render()` 會在任何按鍵之前把這兩個補成真的值，見上面
             // 欄位的文件註解。
             area_width: 0,
@@ -192,12 +205,13 @@ impl<'a> ShellView<'a> {
         self.before.request_graph_clear();
     }
 
-    /// 現在能不能換資料——指令沒在跑（`rx.is_none()`）才行。指令執行中
+    /// 現在能不能換資料——指令沒在跑（`rx.is_none()`），且底下的 view 本身
+    /// 能換（GitHub view 沒有 `RefreshViewContext`，不能）。指令執行中
     /// 換資料會讓正在跑的背景 thread 的 `Receiver` 被連帶丟掉，見
     /// `poll_output` 對過期喚醒的處理；`App::try_swap()` 每輪都會問一次，
     /// 指令跑完的下一輪自然就能換，不需要另外記一個「欠一次重載」的旗標。
     pub fn can_swap(&self) -> bool {
-        self.rx.is_none()
+        self.rx.is_none() && self.before.can_swap()
     }
 
     /// 換資料時呼叫，把 `ShellView` 的狀態搬進 `RefreshViewContext::Shell`，
@@ -322,22 +336,7 @@ impl<'a> ShellView<'a> {
             self.request_graph_clear();
         }
 
-        let params = self.commit.as_ref().map(|commit| {
-            external_command_parameters(
-                &[],
-                commit,
-                &self.refs,
-                self.marked_commit_hash.as_ref(),
-                self.area_width,
-                self.area_height,
-            )
-        });
-        let expanded = match expand_shell_command_line(
-            &value,
-            params.as_ref(),
-            self.area_width,
-            self.area_height,
-        ) {
+        let expanded = match self.expand(&value) {
             Ok(s) => s,
             Err(err) => {
                 self.set_output(vec![Line::styled(
@@ -378,6 +377,41 @@ impl<'a> ShellView<'a> {
         });
     }
 
+    /// 把指令裡的 marker 換成實際值。
+    fn expand(&self, value: &str) -> Result<String, String> {
+        let (command, params) = match &self.target {
+            ShellTarget::Commit {
+                commit,
+                refs,
+                marked_commit_hash,
+            } => {
+                let params = commit.as_deref().map(|commit| {
+                    external_command_parameters(
+                        &[],
+                        commit,
+                        refs,
+                        marked_commit_hash.as_ref(),
+                        self.area_width,
+                        self.area_height,
+                    )
+                });
+                (value.to_string(), params)
+            }
+            ShellTarget::GitHub { number } => {
+                let command = match number {
+                    // 純數字，不需要 shell quote。
+                    Some(n) => value.replace(GITHUB_NUMBER_MARKER, &n.to_string()),
+                    None if value.contains(GITHUB_NUMBER_MARKER) => {
+                        return Err(t!("view.shell.no_number").into_owned());
+                    }
+                    None => value.to_string(),
+                };
+                (command, None)
+            }
+        };
+        expand_shell_command_line(&command, params.as_ref(), self.area_width, self.area_height)
+    }
+
     pub fn render(&mut self, f: &mut Frame, area: Rect, marquee_frame: u64) {
         // `{{area_width}}`／`{{area_height}}` marker 用的尺寸——用當下即時
         // `area` 更新，見欄位文件註解。算式必須跟下面的 `output_height`
@@ -415,16 +449,20 @@ impl<'a> ShellView<'a> {
     }
 
     fn render_input(&mut self, f: &mut Frame, area: Rect, running: bool) {
-        const PROMPT: &str = "\u{f120} $ ";
-        // 顯示寬度（icon、空白、$、空白各 1 格），不能用 `len()`：那是 UTF-8 byte 數
-        const PROMPT_WIDTH: u16 = 4;
+        // 帶上編號：終端矮到 GitHub 列表擠不出選取列時，仍看得到指令會打到誰。
+        let prompt = match self.target {
+            ShellTarget::GitHub { number: Some(n) } => format!("\u{f120} #{n} $ "),
+            _ => "\u{f120} $ ".to_string(),
+        };
+        // 顯示寬度，不能用 `len()`：那是 UTF-8 byte 數
+        let prompt_width = Span::raw(prompt.as_str()).width() as u16;
         let block = Block::default()
             .borders(Borders::TOP)
             .style(Style::default().fg(self.ctx.color_theme.divider_fg))
             .padding(Padding::horizontal(1));
         let inner = block.inner(area);
 
-        let inner_width = inner.width.saturating_sub(PROMPT_WIDTH).max(1) as usize;
+        let inner_width = inner.width.saturating_sub(prompt_width).max(1) as usize;
         // `visual_scroll` 回傳的是顯示寬度（tui-input 用 UnicodeWidthChar 累加），
         // 不是 byte offset——直接拿去切 `&value()[scroll..]` 在中文輸入下會切在
         // char 中間、當場 panic。`split_at_width` 就是用同一套寬度計算找 char
@@ -432,7 +470,7 @@ impl<'a> ShellView<'a> {
         let scroll = self.input.visual_scroll(inner_width);
         let (_, visible) = split_at_width(self.input.value(), scroll);
 
-        let mut spans = vec![Span::raw(PROMPT), Span::raw(visible)];
+        let mut spans = vec![Span::raw(prompt), Span::raw(visible)];
         if running {
             spans.push(Span::styled(
                 t!("view.shell.running"),
@@ -446,7 +484,7 @@ impl<'a> ShellView<'a> {
         f.render_widget(paragraph, area);
 
         if !running {
-            let x = inner.x + PROMPT_WIDTH + (self.input.visual_cursor() - scroll) as u16;
+            let x = inner.x + prompt_width + (self.input.visual_cursor() - scroll) as u16;
             let y = inner.y;
             match &self.ctx.ui_config.cursor_type {
                 CursorType::Native => f.set_cursor_position((x, y)),
@@ -479,5 +517,62 @@ impl Drop for ShellView<'_> {
                 let _ = child.kill();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    use super::*;
+
+    fn shell_with(target: ShellTarget) -> ShellView<'static> {
+        let (tx, _rx) = Sender::channel_for_test();
+        let ctx = AppContext::for_test();
+        ShellView::new(View::Default, target, PathBuf::new(), ctx, tx)
+    }
+
+    #[test]
+    fn number_marker_expands_to_the_number_captured_at_open() {
+        let view = shell_with(ShellTarget::GitHub { number: Some(278) });
+        assert_eq!(
+            view.expand("gh pr view {{number}} && echo {{number}}"),
+            Ok("gh pr view 278 && echo 278".to_string())
+        );
+    }
+
+    #[test]
+    fn number_marker_without_a_selection_is_an_error_but_plain_commands_run() {
+        let view = shell_with(ShellTarget::GitHub { number: None });
+        assert!(view.expand("gh pr close {{number}}").is_err());
+        assert_eq!(view.expand("git status"), Ok("git status".to_string()));
+    }
+
+    #[test]
+    fn number_marker_is_left_alone_in_the_commit_shell() {
+        let view = shell_with(ShellTarget::Commit {
+            commit: None,
+            refs: Vec::new(),
+            marked_commit_hash: None,
+        });
+        assert_eq!(
+            view.expand("echo {{number}}"),
+            Ok("echo {{number}}".to_string())
+        );
+    }
+
+    #[test]
+    fn prompt_shows_the_number_and_the_cursor_follows_it() {
+        let mut view = shell_with(ShellTarget::GitHub { number: Some(278) });
+        view.input = Input::new("中文".to_string());
+        let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
+        terminal.draw(|f| view.render(f, f.area(), 0)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        // 倒數第二列是分隔線，最後一列是輸入列（沒有輸出面板）
+        let row: String = (0..40).map(|x| buffer[(x, 5)].symbol()).collect();
+        assert!(row.contains("#278 $ "), "{row}");
+        // 左 padding 1 + prompt 寬 9 + 兩個全形字 4
+        terminal.backend_mut().assert_cursor_position((14, 5));
     }
 }

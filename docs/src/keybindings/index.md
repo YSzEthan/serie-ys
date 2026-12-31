@@ -144,6 +144,7 @@
 | <kbd>r</kbd> | 重新整理 | `refresh` |
 | <kbd>f</kbd> | fetch 所有 remote（完成後重新載入 Branches） | `fetch` |
 | <kbd>O</kbd> | 用瀏覽器開 repo 首頁（origin，或唯一的 remote） | `open_repo_web` |
+| <kbd>/</kbd> | 開啟 Shell（{{number}} = 選取的 issue／PR 編號） | `shell_toggle` |
 | <kbd>p</kbd> | merge PR：彈窗選擇合併方式與要刪除的 branch，再確認 | `merge_pr` |
 | <kbd>X</kbd> | 關閉／重新開啟 issue 或 PR | `toggle_issue_state` |
 | <kbd>P</kbd> | PR 標為可供 review／轉回 draft | `toggle_pr_draft` |

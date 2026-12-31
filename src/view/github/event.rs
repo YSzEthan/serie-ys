@@ -277,6 +277,9 @@ impl<'a> GitHubView<'a> {
             UserEvent::OpenRepoWeb => {
                 self.tx.send(AppEvent::OpenRepoWeb);
             }
+            UserEvent::ShellToggle => {
+                self.tx.send(AppEvent::OpenShell);
+            }
             _ => {}
         }
     }
@@ -311,6 +314,7 @@ impl<'a> GitHubView<'a> {
             UserEvent::GitHubToggle | UserEvent::Cancel | UserEvent::Close => {
                 self.tx.send(AppEvent::CloseGitHub);
             }
+            UserEvent::ShellToggle => self.tx.send(AppEvent::OpenShell),
             UserEvent::RefList => self.select_tab(self.active_tab.next()),
             UserEvent::RefListPrev => self.select_tab(self.active_tab.prev()),
             UserEvent::NavigateDown | UserEvent::SelectDown => {
