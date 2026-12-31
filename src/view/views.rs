@@ -12,9 +12,17 @@ use crate::{
         WorkingChanges,
     },
     view::{
-        create_tag::CreateTagView, delete_ref::DeleteRefView, delete_tag::DeleteTagView,
-        detail::DetailView, github::GitHubView, help::HelpView, list::ListView, refs::RefsView,
-        release_notes::ReleaseNotesView, shell::ShellView, user_command::UserCommandView,
+        create_tag::CreateTagView,
+        delete_ref::DeleteRefView,
+        delete_tag::DeleteTagView,
+        detail::DetailView,
+        github::GitHubView,
+        help::HelpView,
+        list::ListView,
+        refs::RefsView,
+        release_notes::ReleaseNotesView,
+        shell::{ShellTarget, ShellView},
+        user_command::UserCommandView,
         LabelMode, RefsOrigin,
     },
     widget::{
@@ -143,12 +151,13 @@ impl<'a> View<'a> {
         }
     }
 
-    /// 目前的 GitHub view。說明蓋在上面時 GitHub view 被收進 `HelpView::before`，
-    /// 背景載入的結果仍要送得到它，不然關掉說明回來會卡在載入中。
+    /// 目前的 GitHub view。說明或 Shell 蓋在上面時 GitHub view 被收進它們的
+    /// `before`，背景載入的結果仍要送得到它，不然關掉它們回來會卡在載入中。
     pub fn github_view_mut(&mut self) -> Option<&mut crate::view::github::GitHubView<'a>> {
         match self {
             View::GitHub(v) => Some(v),
             View::Help(h) => h.before_view_mut().github_view_mut(),
+            View::Shell(s) => s.before_view_mut().github_view_mut(),
             _ => None,
         }
     }
@@ -353,22 +362,12 @@ impl<'a> View<'a> {
 
     pub fn of_shell(
         before: View<'a>,
-        commit: Option<Commit>,
-        refs: Vec<Ref>,
-        marked_commit_hash: Option<CommitHash>,
+        target: ShellTarget,
         repo_path: PathBuf,
         ctx: Rc<AppContext>,
         tx: Sender,
     ) -> Self {
-        View::Shell(Box::new(ShellView::new(
-            before,
-            commit,
-            refs,
-            marked_commit_hash,
-            repo_path,
-            ctx,
-            tx,
-        )))
+        View::Shell(Box::new(ShellView::new(before, target, repo_path, ctx, tx)))
     }
 
     /// `AppEvent::ShellOutputReady` 抵達時呼叫——見
@@ -384,7 +383,7 @@ impl<'a> View<'a> {
     /// 涵蓋的 view 必須同步（規則只有一份，改一邊就要回來改另一邊）：
     ///
     /// - List／Detail／UserCommand／Refs：能換
-    /// - Shell：指令沒在跑才能換，見 `ShellView::can_swap`
+    /// - Shell：指令沒在跑、且底下的 view 能換才能換，見 `ShellView::can_swap`
     /// - CreateTag／DeleteTag／DeleteRef／Help／GitHub／ReleaseNotes：
     ///   不能換，等使用者關掉——這些 dialog／overlay 自己的狀態沒有對應的
     ///   `RefreshViewContext` 欄位可以裝，換資料只能等它們關閉之後才做。
@@ -419,8 +418,8 @@ impl<'a> View<'a> {
             )),
             View::UserCommand(view) => Some(view.refresh_context()),
             View::Refs(view) => Some(view.refresh_context()),
-            // `open_shell` 只接受 List/Detail 當 `before`，`take_refresh_context`
-            // 內部再委派一次同一個函式，定義域因此涵蓋得到。
+            // 內部再委派一次同一個函式；`before` 是 GitHub view 時
+            // `can_swap()` 為 false，走不到這裡。
             View::Shell(view) => view.take_refresh_context(),
             View::Default
             | View::CreateTag(_)
@@ -536,8 +535,8 @@ impl<'a> View<'a> {
 /// 的一個 variant，但全部都帶 `list_context`——那其實是「底層 view 長怎樣」
 /// 跟「list 的捲動/選取狀態」兩個維度硬塞進同一個 enum。拆開成 `list` +
 /// `view` 兩個欄位，`shell` 是疊加在 `view` 上面的第三個、獨立的維度
-/// （只會跟 `ViewContext::List` / `ViewContext::Detail` 同時出現，因為
-/// `open_shell` 只接受這兩種 view）。
+/// （只會跟 `ViewContext::List` / `ViewContext::Detail` 同時出現：從
+/// GitHub view 開的 shell `can_swap()` 為 false，不會走到這裡）。
 #[derive(Debug, Clone)]
 pub struct RefreshViewContext {
     pub list: ListRefreshViewContext,

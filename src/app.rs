@@ -36,7 +36,10 @@ use crate::{
     process::run_with_timeout,
     reload::{Loaded, Reloader},
     update::UpdateSettings,
-    view::{dispatch_delete_branch, LabelMode, RefreshViewContext, RefsOrigin, View, ViewContext},
+    view::{
+        dispatch_delete_branch, shell::ShellTarget, LabelMode, RefreshViewContext, RefsOrigin,
+        View, ViewContext,
+    },
     widget::{
         commit_list::{CommitInfo, CommitListState, MatchOptions, RawCommitIdx},
         force_update_after_style_edges,
@@ -118,6 +121,26 @@ pub struct AppContext {
     /// 最終值，不同於 `core_config.shell.command` 那個可能是 `None` 的
     /// 原始設定，見 `resolve_shell_command`。
     pub shell_command: Vec<String>,
+}
+
+#[cfg(test)]
+impl AppContext {
+    /// 測試用：內建預設鍵位，其餘全預設。
+    pub(crate) fn for_test() -> Rc<Self> {
+        Rc::new(AppContext {
+            keybind: KeyBind::new(None),
+            core_config: Default::default(),
+            ui_config: Default::default(),
+            color_theme: Default::default(),
+            graph_style: Default::default(),
+            graph_width: None,
+            compact: None,
+            update: Default::default(),
+            auto_fetch: Default::default(),
+            fetch_prune: Default::default(),
+            shell_command: Vec::new(),
+        })
+    }
 }
 
 /// `AppContext.shell_command` 的解析邏輯：設定檔的原始值到 `resolve_shell_command`
@@ -1852,26 +1875,18 @@ impl App<'_> {
     }
 
     fn open_shell(&mut self) {
-        let commit_list_state = match self.view {
-            View::List(ref mut view) => view.as_list_state(),
-            View::Detail(ref mut view) => view.as_list_state(),
+        let target = match self.view {
+            View::List(ref mut view) => commit_shell_target(self.repository, view.as_list_state()),
+            View::Detail(ref mut view) => {
+                commit_shell_target(self.repository, view.as_list_state())
+            }
+            View::GitHub(ref view) => ShellTarget::GitHub {
+                number: view.selected_number(),
+            },
             _ => return,
         };
-        // Working changes（virtual row）沒有真正的 commit，`selected_commit_hash`
-        // 會 fallback 回第一個 commit——`commit` 傳 `None`，`{{target_hash}}`
-        // 系列 marker 交給 `ShellView::run()` 判斷指令有沒有真的用到，用到
-        // 才報錯；`git status` 這類不含 marker 的指令照樣能在這一列跑。
-        let (commit, refs) = if commit_list_state.is_virtual_row_selected() {
-            (None, Vec::new())
-        } else {
-            let (commit, refs) = self
-                .repository
-                .commit_refs(commit_list_state.selected_commit_hash());
-            (Some(commit.clone()), refs)
-        };
-        let marked_commit_hash = commit_list_state.marked_commit_hash().cloned();
         let repo_path = self.repository.path().to_path_buf();
-        // 在 `mem::take` 之前對還沒被包住的 List/Detail 設旗標——list/detail
+        // 在 `mem::take` 之前對還沒被包住的 view 設旗標——list/detail
         // 底下多擠出一行輸入列，graph 是用終端圖形協定畫的，區域縮小不清
         // 一次會留殘影。旗標設在這裡、`terminal.clear()` 由主迴圈的
         // `take_graph_clear()` 統一執行（見 `View::Shell` 對它的委派），
@@ -1880,9 +1895,7 @@ impl App<'_> {
         let before_view = std::mem::take(&mut self.view);
         self.view = View::of_shell(
             before_view,
-            commit,
-            refs,
-            marked_commit_hash,
+            target,
             repo_path,
             self.ctx.clone(),
             self.ec.sender(),
@@ -3046,6 +3059,23 @@ fn global_app_event(
     }
 }
 
+/// commit 列表／Detail 開啟 shell 時的 marker 代入對象。
+fn commit_shell_target(repository: &Repository, state: &CommitListState) -> ShellTarget {
+    // Working changes（virtual row）沒有真正的 commit，`selected_commit_hash`
+    // 會 fallback 回第一個 commit，不能拿來代入。
+    let (commit, refs) = if state.is_virtual_row_selected() {
+        (None, Vec::new())
+    } else {
+        let (commit, refs) = repository.commit_refs(state.selected_commit_hash());
+        (Some(Box::new(commit.clone())), refs)
+    };
+    ShellTarget::Commit {
+        commit,
+        refs,
+        marked_commit_hash: state.marked_commit_hash().cloned(),
+    }
+}
+
 /// 沒綁定的按鍵要交給 view（而不是累積成數字前綴）。GitHub view 的數字鍵
 /// 用來切分頁，所以不收 count。
 fn unbound_key_goes_to_view(view: &View, input_mode: bool) -> bool {
@@ -3314,23 +3344,34 @@ mod tests {
             Duration::from_secs(60),
             tx.clone(),
         );
-        let ctx = Rc::new(AppContext {
-            keybind: KeyBind::new(None),
-            core_config: Default::default(),
-            ui_config: Default::default(),
-            color_theme: Default::default(),
-            graph_style: Default::default(),
-            graph_width: None,
-            compact: None,
-            update: Default::default(),
-            auto_fetch: Default::default(),
-            fetch_prune: Default::default(),
-            shell_command: Vec::new(),
-        });
+        let ctx = AppContext::for_test();
         let mut view = View::of_help(github, ctx, tx);
         assert!(matches!(view, View::Help(_)));
         assert!(view.github_view_mut().is_some());
         assert!(View::Default.github_view_mut().is_none());
+    }
+
+    #[test]
+    fn github_view_mut_reaches_through_shell_and_blocks_swap() {
+        let (tx, _rx) = crate::event::Sender::channel_for_test();
+        let github = View::of_github(
+            View::Default,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Duration::from_secs(60),
+            tx.clone(),
+        );
+        let ctx = AppContext::for_test();
+        let mut view = View::of_shell(
+            github,
+            ShellTarget::GitHub { number: None },
+            PathBuf::new(),
+            ctx,
+            tx,
+        );
+        assert!(view.github_view_mut().is_some());
+        assert!(!view.can_swap(), "GitHub view 沒有 RefreshViewContext");
     }
 
     #[test]

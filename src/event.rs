@@ -1640,7 +1640,8 @@ impl KeyScope {
             ),
             KeyScope::GitHub => matches!(
                 event,
-                E::Close
+                E::ShellToggle
+                    | E::Close
                     | E::RefList
                     | E::RefListPrev
                     | E::NavigateDown

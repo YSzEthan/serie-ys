@@ -1481,6 +1481,18 @@ impl<'a> GitHubView<'a> {
         }
     }
 
+    /// Shell 的 `{{number}}` 代入值：選取中的 issue／PR 編號。
+    pub fn selected_number(&self) -> Option<u64> {
+        // `actual_index` 在篩選零筆時回 0，不擋掉會拿到畫面上沒有的項目。
+        if self.selected_index >= self.current_list_len() {
+            return None;
+        }
+        match self.active_tab {
+            GitHubTab::Ci => self.selected_ci().map(|e| e.number),
+            _ => self.selected_number_and_kind().map(|(number, _)| number),
+        }
+    }
+
     fn selected_number_and_kind(&self) -> Option<(u64, GhItemKind)> {
         let idx = self.actual_index(self.selected_index);
         match self.active_tab {
@@ -1643,7 +1655,9 @@ impl<'a> GitHubView<'a> {
             self.adjust_branch_scroll();
             return;
         }
-        let visible = self.list_rows();
+        // 區域矮到一列都放不下時（Shell 開著、終端很矮）仍要讓 `offset`
+        // 停在選取列上，不然會多捲一列，放大後選取列在畫面外。
+        let visible = self.list_rows().max(1);
         if self.selected_index < self.offset {
             self.offset = self.selected_index;
         } else if self.selected_index >= self.offset + visible {
@@ -5702,5 +5716,57 @@ mod tests {
             ci_rows_page(vec![(2, Some(CheckState::Passed))]),
         );
         assert_eq!(view.pull_requests[1].ci, Some(CheckState::Pending));
+    }
+
+    #[test]
+    fn slash_opens_shell_from_list_and_preview_but_is_text_while_searching() {
+        let (mut view, rx) = three_prs();
+        for focus in [GitHubFocus::List, GitHubFocus::Preview] {
+            view.focus = focus;
+            press(&mut view, UserEvent::ShellToggle);
+            assert!(
+                rx.try_iter().any(|e| matches!(e, AppEvent::OpenShell)),
+                "{focus:?}"
+            );
+        }
+        view.focus = GitHubFocus::Prompt;
+        press(&mut view, UserEvent::ShellToggle);
+        assert!(!rx.try_iter().any(|e| matches!(e, AppEvent::OpenShell)));
+    }
+
+    #[test]
+    fn selected_number_follows_selection_and_is_none_without_a_visible_item() {
+        let (mut view, _rx) = three_prs();
+        view.selected_index = 1;
+        assert_eq!(view.selected_number(), Some(2));
+
+        // 篩到零筆時 `actual_index` 會回 0，不能因此拿到第一筆
+        view.search_input = Input::new("zzz".to_string());
+        view.recompute_filtered_indices();
+        view.selected_index = 0;
+        assert_eq!(view.current_list_len(), 0);
+        assert_eq!(view.selected_number(), None);
+
+        view.search_input = Input::default();
+        view.recompute_filtered_indices();
+        for tab in [GitHubTab::Issues, GitHubTab::Branches, GitHubTab::Ci] {
+            view.active_tab = tab;
+            assert_eq!(view.selected_number(), None, "{tab:?} 沒有資料");
+        }
+    }
+
+    #[test]
+    fn selection_stays_visible_after_the_list_shrinks_to_nothing_and_grows_back() {
+        let prs = (1..=10).map(|n| pr_by(n, "alice", "title")).collect();
+        let (mut view, _rx) = view_with_items(Vec::new(), prs);
+        view.selected_index = 9;
+        for height in [6, 4, 3, 2, 1] {
+            view.height = height;
+            view.adjust_scroll();
+            assert!(view.offset <= 9, "height={height} offset={}", view.offset);
+        }
+        view.height = 20;
+        view.adjust_scroll();
+        assert!(view.offset <= 9 && 9 < view.offset + view.list_rows());
     }
 }
