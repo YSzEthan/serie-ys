@@ -1,5 +1,34 @@
 # Changelog
 
+## [4.19.0](https://github.com/YSzEthan/serie-ys/compare/v4.18.0...v4.19.0) (2026-12-31)
+
+
+### Features
+
+* PR 列表的 head 縮寫保留多段編號 (#266) (#267) ([57b0315](https://github.com/YSzEthan/serie-ys/commit/57b031523a6a060c6b9f5746903cf7da11f87458))
+* PR 列表依 CI 結果上色 (#277) (#278) ([612db79](https://github.com/YSzEthan/serie-ys/commit/612db7973986170f332c9375a2db081361b4a292))
+* GitHub view 也能開啟 Shell (#279) (#280) ([5ed7780](https://github.com/YSzEthan/serie-ys/commit/5ed77808cad5b34a143a9a0f24aa5c9cc802e789))
+
+
+### Bug Fixes
+
+* hc pane 內改走 OSC 52 並偵測遠端 client (#270) (#271) ([4e4b046](https://github.com/YSzEthan/serie-ys/commit/4e4b04617d1aecbbe3c6a13dfa727ec131c9e0c6))
+
+
+### Build System
+
+* 同步 upstream v0.11.2 的依賴更新 (#272) (#274) ([f4fb333](https://github.com/YSzEthan/serie-ys/commit/f4fb333d275f8673a38eeba7ecd22afff6be9897))
+
+
+### Tests
+
+* 移植 upstream v0.11.2 圖形測試驗證 lane 引擎的 merge 走線 (#273) (#276) ([0d49dac](https://github.com/YSzEthan/serie-ys/commit/0d49dac8256c5f7c0ccdc6861e117b1d50513182))
+
+
+### Chores
+
+* 加入 CodeRabbit 設定讓進 dev 的 PR 自動 review (#268) (#269) ([24276fc](https://github.com/YSzEthan/serie-ys/commit/24276fc969ef741d0d09f735356ed6a742b6587c))
+
 ## [4.18.0](https://github.com/YSzEthan/serie-ys/compare/v4.17.0...v4.18.0) (2026-12-02)
 
 
