@@ -449,18 +449,23 @@ impl<'a> ShellView<'a> {
     }
 
     fn render_input(&mut self, f: &mut Frame, area: Rect, running: bool) {
-        // 帶上編號：終端矮到 GitHub 列表擠不出選取列時，仍看得到指令會打到誰。
-        let prompt = match self.target {
-            ShellTarget::GitHub { number: Some(n) } => format!("\u{f120} #{n} $ "),
-            _ => "\u{f120} $ ".to_string(),
-        };
-        // 顯示寬度，不能用 `len()`：那是 UTF-8 byte 數
-        let prompt_width = Span::raw(prompt.as_str()).width() as u16;
         let block = Block::default()
             .borders(Borders::TOP)
             .style(Style::default().fg(self.ctx.color_theme.divider_fg))
             .padding(Padding::horizontal(1));
         let inner = block.inner(area);
+
+        // 帶上編號：終端矮到 GitHub 列表擠不出選取列時，仍看得到指令會打到誰。
+        // 窄到帶編號就沒有輸入欄位時退回不帶編號。顯示寬度不能用 `len()`：
+        // 那是 UTF-8 byte 數。
+        let numbered = match self.target {
+            ShellTarget::GitHub { number: Some(n) } => Some(format!("\u{f120} #{n} $ ")),
+            _ => None,
+        };
+        let prompt = numbered
+            .filter(|p| Span::raw(p.as_str()).width() < usize::from(inner.width))
+            .unwrap_or_else(|| "\u{f120} $ ".to_string());
+        let prompt_width = Span::raw(prompt.as_str()).width() as u16;
 
         let inner_width = inner.width.saturating_sub(prompt_width).max(1) as usize;
         // `visual_scroll` 回傳的是顯示寬度（tui-input 用 UnicodeWidthChar 累加），
@@ -574,5 +579,18 @@ mod tests {
         assert!(row.contains("#278 $ "), "{row}");
         // 左 padding 1 + prompt 寬 9 + 兩個全形字 4
         terminal.backend_mut().assert_cursor_position((14, 5));
+    }
+
+    #[test]
+    fn narrow_prompt_drops_the_number_to_keep_room_for_input() {
+        let mut view = shell_with(ShellTarget::GitHub { number: Some(278) });
+        let mut terminal = Terminal::new(TestBackend::new(10, 6)).unwrap();
+        terminal.draw(|f| view.render(f, f.area(), 0)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..10).map(|x| buffer[(x, 5)].symbol()).collect();
+        assert!(!row.contains("#278"), "{row}");
+        // 左 padding 1 + 不帶編號的 prompt 寬 4
+        terminal.backend_mut().assert_cursor_position((5, 5));
     }
 }
