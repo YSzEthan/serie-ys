@@ -505,6 +505,11 @@ mod tests {
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(args)
             .current_dir(dir)
+            // 開發者的 git 設定（commit.gpgsign 之類）不能影響 fixture。
+            .env("GIT_CONFIG_NOSYSTEM", "true")
+            .env("HOME", "/dev/null")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_CONFIG_GLOBAL")
             .output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");

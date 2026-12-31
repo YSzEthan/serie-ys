@@ -251,6 +251,16 @@
                 "name",
                 "commands"
               ],
+              "if": {
+                "properties": {
+                  "type": { "const": "inline" }
+                }
+              },
+              "then": {
+                "properties": {
+                  "refresh": { "const": false }
+                }
+              },
               "additionalProperties": false
             }
           },

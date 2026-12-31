@@ -207,6 +207,8 @@ impl<'a> TestRepo<'a> {
             .env("GIT_COMMITTER_EMAIL", "test@example.com")
             .env("GIT_CONFIG_NOSYSTEM", "true")
             .env("HOME", "/dev/null")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_CONFIG_GLOBAL")
             .output()
             .unwrap_or_else(|_| panic!("failed to execute git {}", args.join(" ")));
         assert!(
