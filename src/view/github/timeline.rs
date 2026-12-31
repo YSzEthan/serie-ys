@@ -45,6 +45,8 @@ pub(super) struct TimelineEntry {
     /// 靠這個欄位偵測「commit 數／mergeable 都沒變，但內容變了」——CI 狀態
     /// 從 PENDING 換成 SUCCESS 正是這種情況，其他既有欄位偵測不到。
     pub(super) rev: u64,
+    /// 列表顏色在這份內容抓回來之後變過（被別的請求順便更新），下次選到要重抓。
+    pub(super) ci_stale: bool,
 }
 
 /// timeline 攤平後的一個可渲染區塊：同一個 section 底下連續出現的

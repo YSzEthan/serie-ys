@@ -1,0 +1,16 @@
+●─╮  Merge branch 'c'
+│ ●─╮  Merge branch 'master' into c
+│ ● │  Start c
+●─│─│─╮  Merge branch 'a'
+│ │ │ ●─╮  Merge branch 'master' into a
+│ │ │ ● │  Start a
+●─│─╯ │ │  Update main 4
+●─╯─╮ │ │  Merge branch 'b'
+│   ●─│─┤  Merge branch 'master' into b
+│   ● │ │  Continue b
+│ ╭─● │ │  Merge branch 'master' into b
+│ │ ● │ │  Start b
+● │ │ │ │  Update main 3
+●─│─│─│─╯  Update main 2
+●─╯ │ │  Update main 1
+●───╯─╯  Initial commit

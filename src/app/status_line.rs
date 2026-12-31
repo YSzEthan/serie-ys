@@ -325,6 +325,7 @@ fn cycle_method(method: MergeMethod, forward: bool) -> MergeMethod {
 /// 本機追蹤 ref ✘。
 fn merge_pr_prompt_line(
     number: u64,
+    url: String,
     head_ref: String,
     state: StateFilter,
     remote_deletable: bool,
@@ -343,6 +344,7 @@ fn merge_pr_prompt_line(
     }
     StatusLine::MergePrPrompt {
         number,
+        url,
         head_ref,
         state,
         local_delete,
@@ -393,6 +395,7 @@ enum StatusLine {
     },
     MergePrPrompt {
         number: u64,
+        url: String,
         head_ref: String,
         state: StateFilter,
         /// `None` = 本地找不到同名分支，或該分支正是目前 HEAD——表單不出現 Local 列。
@@ -708,6 +711,7 @@ impl StatusLineState {
     pub(super) fn open_merge_pr_prompt(
         &mut self,
         number: u64,
+        url: String,
         head_ref: String,
         state: StateFilter,
         remote_deletable: bool,
@@ -716,6 +720,7 @@ impl StatusLineState {
     ) {
         self.line = merge_pr_prompt_line(
             number,
+            url,
             head_ref,
             state,
             remote_deletable,
@@ -1209,6 +1214,7 @@ impl StatusLineState {
         let keybind = &self.ctx.keybind;
         let StatusLine::MergePrPrompt {
             number,
+            url,
             head_ref,
             state,
             local_delete,
@@ -1259,6 +1265,7 @@ impl StatusLineState {
                     let enabled = |opt| rows.iter().any(|&(o, checked)| o == opt && checked);
                     request = Some(AppEvent::MergePrRequested {
                         number: *number,
+                        url: url.clone(),
                         state: *state,
                         method: *method,
                         delete_local_branch: enabled(MergeDelete::Local)
@@ -2127,6 +2134,7 @@ mod tests {
     ) -> StatusLine {
         merge_pr_prompt_line(
             42,
+            "https://github.com/o/r/pull/42".into(),
             "feature/x".into(),
             StateFilter::Open,
             remote_deletable,

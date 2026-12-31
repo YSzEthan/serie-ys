@@ -1,0 +1,11 @@
+●─╮  Merge branch 'e'
+●─│─╮  Merge branch 'd'
+●─│─│─╮  Merge branch 'c'
+│ ● │ │  Follow up on c
+│ │ ● │  Start d
+●─│─╯─│─╮  Merge branch 'b'
+│ ●───╯ │  Follow up on b
+●─│─╮   │  Merge branch 'a'
+│ ●─│───╯  Follow up on a
+│ ●─╯  Start a
+●─╯  Initial commit

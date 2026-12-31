@@ -12,7 +12,7 @@ use rust_i18n::t;
 
 use crate::{
     color::{MUTED_FG, TEXT_COLOR},
-    github::{CiState, GhIssue, GhPullRequest},
+    github::{CheckState, CiState, GhIssue, GhPullRequest},
     widget::truncate_line,
 };
 
@@ -947,6 +947,8 @@ struct RowFields<'a> {
     number_text: String,
     state_text: &'a str,
     state_color: Color,
+    /// 有值時 `#N` 的顏色改表示 CI。
+    ci: Option<CheckState>,
     labels: &'a [crate::github::GhLabel],
     author: &'a str,
     title: &'a str,
@@ -956,7 +958,8 @@ struct RowFields<'a> {
 /// `scrolled=true` 代表標題因溢出而套用了跑馬燈——呼叫端要讓跑馬燈計時器繼續跳動。
 ///
 /// 欄位之間固定留 `gap`；沒有標籤時整欄省略。窄版沒有狀態格，改用 `#N`
-/// 的顏色表示狀態，`#N`、作者都不補寬，標題才有地方放。
+/// 的顏色表示狀態，`#N`、作者都不補寬，標題才有地方放。有 CI 結果的 open PR 例外，
+/// 兩種寬度的 `#N` 都表示 CI。
 fn render_row(
     row: &RowFields<'_>,
     layout: RowLayout,
@@ -972,10 +975,12 @@ fn render_row(
     let gap = if layout.narrow { " " } else { "  " };
 
     let mut cells: Vec<Vec<Span<'static>>> = Vec::with_capacity(4);
-    let number_color = if layout.narrow {
-        row.state_color
-    } else {
-        MUTED_FG
+    let number_color = match row.ci {
+        Some(CheckState::Passed) => Color::Green,
+        Some(CheckState::Pending) => Color::Yellow,
+        Some(CheckState::Failed) => Color::Red,
+        None if layout.narrow => row.state_color,
+        None => MUTED_FG,
     };
     let number = console::pad_str(
         &row.number_text,
@@ -1038,6 +1043,7 @@ fn render_issue_line(
             number_text: issue_number_text(issue.number),
             state_text: &state_text,
             state_color: state_color(&issue.state),
+            ci: None,
             labels: &issue.labels,
             author: &issue.author.login,
             title: &issue.title,
@@ -1064,6 +1070,7 @@ fn render_pr_line(
             number_text: pr_number_text(pr),
             state_text: &state_text,
             state_color: color,
+            ci: pr.ci.filter(|_| pr.state == "OPEN"),
             labels: &pr.labels,
             author: &pr.author.login,
             title: &pr.title,
@@ -1123,6 +1130,7 @@ mod tests {
             updated_at: String::new(),
             linked_issues: Vec::new(),
             diff_stat: crate::github::DiffStat::default(),
+            ci: None,
         }
     }
 
@@ -1224,6 +1232,34 @@ mod tests {
             line_text(&line).starts_with("  #7      "),
             "{}",
             line_text(&line)
+        );
+    }
+
+    #[test]
+    fn pr_number_color_shows_ci_only_for_open_prs() {
+        let number_color = |state: &str, ci, narrow| {
+            let mut pr = test_pr(1, "topic", None);
+            pr.state = state.to_string();
+            pr.ci = ci;
+            let (line, _) = render_pr_line(&pr, test_layout(narrow, 0), false, None);
+            line.spans[1].style.fg
+        };
+        use CheckState::{Failed, Passed, Pending};
+        for narrow in [false, true] {
+            for (ci, color) in [
+                (Passed, Color::Green),
+                (Pending, Color::Yellow),
+                (Failed, Color::Red),
+            ] {
+                assert_eq!(number_color("OPEN", Some(ci), narrow), Some(color));
+            }
+        }
+        assert_eq!(number_color("OPEN", None, false), Some(MUTED_FG));
+        assert_eq!(number_color("OPEN", None, true), Some(state_color("OPEN")));
+        assert_eq!(number_color("MERGED", Some(Failed), false), Some(MUTED_FG));
+        assert_eq!(
+            number_color("MERGED", Some(Failed), true),
+            Some(state_color("MERGED"))
         );
     }
 }

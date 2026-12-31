@@ -1,7 +1,7 @@
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::Path;
 use std::process::Command;
-use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rust_i18n::t;
@@ -156,13 +156,17 @@ pub struct GhPullRequest {
     #[serde(default, rename = "closingIssuesReferences")]
     pub linked_issues: Vec<GhRelatedIssue>,
     pub diff_stat: DiffStat,
+    /// head commit 的 CI rollup；`None` = 沒有任何 check。列表上色只認這個值，
+    /// 不拿 timeline 去重後的 `ci_checks` 推導（見 `head_ci_checks`，兩者可能不同）。
+    #[serde(skip)]
+    pub ci: Option<CheckState>,
 }
 
 impl GhPullRequest {
     /// 列表顯示用的 head：同 repo 為 `branch`，fork 為 `owner:branch`。
-    /// branch 以數字結尾時只留結尾那串數字（見 `trailing_digits_or_all`）。
+    /// branch 以數字結尾時只留結尾的編號（見 `trailing_number_or_all`）。
     pub fn head_label(&self) -> String {
-        let branch = trailing_digits_or_all(&self.head_ref_name);
+        let branch = trailing_number_or_all(&self.head_ref_name);
         match &self.head_owner {
             Some(owner) => format!("{owner}:{branch}"),
             None => branch.to_string(),
@@ -170,14 +174,25 @@ impl GhPullRequest {
     }
 }
 
-/// `issue/1234` → `1234`、`issue54321` → `54321`；結尾不是數字就原樣回傳。
-fn trailing_digits_or_all(branch: &str) -> &str {
-    let prefix_len = branch.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-    if prefix_len == branch.len() {
-        branch
-    } else {
-        &branch[prefix_len..]
+/// `issue/1234` → `1234`、`issue/1234-v2` → `1234-v2`；結尾不是數字就原樣回傳。
+/// 從結尾往前收，碰到單字（相鄰兩個字母）或連續兩個符號就停。
+fn trailing_number_or_all(branch: &str) -> &str {
+    if !branch.ends_with(|c: char| c.is_ascii_digit()) {
+        return branch;
     }
+    let is_symbol = |c: char| !(c.is_ascii_digit() || c.is_alphabetic());
+    let mut start = branch.len();
+    let mut prev_symbol = false;
+    let mut chars = branch.char_indices().rev().peekable();
+    while let Some((i, c)) = chars.next() {
+        let word = c.is_alphabetic() && chars.peek().is_some_and(|&(_, p)| p.is_alphabetic());
+        if word || (is_symbol(c) && prev_symbol) {
+            break;
+        }
+        prev_symbol = is_symbol(c);
+        start = i;
+    }
+    branch[start..].trim_start_matches(is_symbol)
 }
 
 /// PR 的變更行數，跟 `baseRefName` 一樣是 PR 本身的屬性，隨 PR 清單查詢
@@ -206,19 +221,36 @@ pub struct GitHubData {
 
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn run_gh(path: &Path, args: &[&str]) -> Result<String, String> {
+fn run_gh<S: AsRef<OsStr>>(path: &Path, args: &[S]) -> Result<String, String> {
+    let (stdout, failure) = run_gh_partial(path, args)?;
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(stdout),
+    }
+}
+
+/// 同 [`run_gh`]，但指令失敗時仍交出 stdout：GraphQL 回應帶 `errors` 時 `gh`
+/// 以非零碼結束，`data` 卻可能是完整的。第二個值是失敗訊息。
+fn run_gh_partial<S: AsRef<OsStr>>(
+    path: &Path,
+    args: &[S],
+) -> Result<(String, Option<String>), String> {
     let mut cmd = Command::new("gh");
     cmd.args(args).current_dir(path);
 
     let output = run_with_timeout(cmd, None, GH_TIMEOUT)?;
 
-    if !output.status.success() {
+    let failure = (!output.status.success()).then(|| {
         let stderr = crate::process::stderr_summary(&output.stderr);
-        return Err(t!("github.error.gh_failed", detail = stderr).into_owned());
-    }
+        t!("github.error.gh_failed", detail = stderr).into_owned()
+    });
 
-    String::from_utf8(output.stdout)
-        .map_err(|e| t!("github.error.invalid_utf8", detail = e).into_owned())
+    match String::from_utf8(output.stdout) {
+        Ok(stdout) => Ok((stdout, failure)),
+        Err(e) => {
+            Err(failure.unwrap_or_else(|| t!("github.error.invalid_utf8", detail = e).into_owned()))
+        }
+    }
 }
 
 pub fn list_issues(
@@ -226,7 +258,6 @@ pub fn list_issues(
     state: &str,
     after: Option<&str>,
 ) -> Result<GhPage<GhIssue>, String> {
-    let (owner, name) = fetch_repo_name_with_owner(path)?;
     let states = match state {
         "open" => "[OPEN]",
         "closed" => "[CLOSED]",
@@ -248,69 +279,45 @@ pub fn list_issues(
             }}
         }}"#
     );
-    let owner_f = format!("owner={owner}");
-    let name_f = format!("name={name}");
-    let query_f = format!("query={query}");
-    let mut args = vec![
-        "api", "graphql", "-F", &owner_f, "-F", &name_f, "-f", &query_f,
-    ];
-    let after_f;
-    if let Some(cursor) = after {
-        after_f = format!("after={cursor}");
-        args.push("-f");
-        args.push(&after_f);
-    }
-    let json = run_gh(path, &args)?;
+    let json = run_graphql(path, &query, &after_var(after))?;
     parse_issues_graphql(&json)
 }
 
-/// key 是 repo path，value 是 `(owner, name)`。只快取成功結果——第一次
-/// 因為沒網路失敗時不能把失敗記起來，否則這個 process 之後再也不會重試。
-///
-/// 用 map 而不是 `OnceLock`：實務上這個 process 只服務一個 repo
-/// （`lib.rs` 只 `Repository::load` 一次），但 `path` 是這個函式的參數，
-/// 用 `OnceLock` 等於對簽名說謊——哪天真的有第二個 path 進來會安靜地
-/// 回錯的值。
-static REPO_NAME_CACHE: LazyLock<Mutex<FxHashMap<PathBuf, (String, String)>>> =
-    LazyLock::new(|| Mutex::new(FxHashMap::default()));
-
-/// 不用 `expect`：快取不需要 poisoning 語意，毒化了照樣可以用。用
-/// `expect` 的話，任何一次 panic 都會讓這個 process 之後每一次 GitHub
-/// 呼叫都 panic，GitHub 功能永久壞掉還看起來像網路問題。
-fn repo_name_cache() -> MutexGuard<'static, FxHashMap<PathBuf, (String, String)>> {
-    REPO_NAME_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+/// GraphQL 查詢裡 owner／name 以外的變數。
+enum GqlVar<'a> {
+    /// 一律 `-f`：`-F` 會把 `123`／`true`／`null` 轉成非字串型別，oid 與游標
+    /// 都可能長成那樣。
+    Str(&'a str, &'a str),
+    Int(&'a str, u64),
 }
 
-/// **絕不持鎖橫跨 `run_gh`**：`run_gh` 現在最長會跑滿 `GH_TIMEOUT`
-/// （20 秒），持鎖跑它的話網路死掉時第二個 caller 要先等 20 秒拿鎖、
-/// 再跑自己的 20 秒，最壞情況直接翻倍——這個函式存在的目的就是不讓
-/// 等待時間被放大。代價：process 生命週期內最多一次多餘的
-/// `gh repo view`；快取在 process 生命週期內不失效（中途改 base repo
-/// 要重啟才生效，罕見動作，可接受）。
-fn fetch_repo_name_with_owner(path: &Path) -> Result<(String, String), String> {
-    if let Some(hit) = repo_name_cache().get(path) {
-        return Ok(hit.clone());
+/// `gh api graphql` 的參數。owner／name 交給 gh 的 `{owner}`／`{repo}`
+/// placeholder（只有 `-F` 會展開），跟 `gh pr`、`gh issue` 解析到同一個 repo。
+fn graphql_args(query: &str, vars: &[GqlVar<'_>]) -> Vec<String> {
+    let mut args = ["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}"]
+        .map(String::from)
+        .to_vec();
+    for var in vars {
+        let (flag, field) = match var {
+            GqlVar::Str(key, value) => ("-f", format!("{key}={value}")),
+            GqlVar::Int(key, value) => ("-F", format!("{key}={value}")),
+        };
+        args.extend([flag.to_string(), field]);
     }
+    args.extend(["-f".to_string(), format!("query={query}")]);
+    args
+}
 
-    let out = run_gh(
-        path,
-        &[
-            "repo",
-            "view",
-            "--json",
-            "nameWithOwner",
-            "--jq",
-            ".nameWithOwner",
-        ],
-    )?;
-    let s = out.trim();
-    let (owner, name) = s
-        .split_once('/')
-        .ok_or_else(|| t!("github.error.unexpected_repo", value = s).into_owned())?;
-    let entry = (owner.to_string(), name.to_string());
+fn run_graphql(path: &Path, query: &str, vars: &[GqlVar<'_>]) -> Result<String, String> {
+    run_gh(path, &graphql_args(query, vars))
+}
 
-    repo_name_cache().insert(path.to_path_buf(), entry.clone());
-    Ok(entry)
+/// 分頁查詢的 `after` 變數；首頁沒有。
+fn after_var(cursor: Option<&str>) -> Vec<GqlVar<'_>> {
+    cursor
+        .map(|c| GqlVar::Str("after", c))
+        .into_iter()
+        .collect()
 }
 
 /// 解析 gh GraphQL 回傳的 JSON；失敗統一包成 `github.error.json_parse`。
@@ -430,7 +437,6 @@ pub fn list_pull_requests(
     state: &str,
     after: Option<&str>,
 ) -> Result<GhPage<GhPullRequest>, String> {
-    let (owner, name) = fetch_repo_name_with_owner(path)?;
     let states = match state {
         "open" => "[OPEN]",
         "closed" => "[CLOSED, MERGED]",
@@ -448,25 +454,23 @@ pub fn list_pull_requests(
                         author {{ login }}
                         labels(first:20) {{ nodes {{ name color }} }}
                         closingIssuesReferences(first:20) {{ nodes {{ number title state url }} }}
+                        {ROLLUP_STATE_FRAGMENT}
                     }}
                 }}
             }}
         }}"#
     );
-    let owner_f = format!("owner={owner}");
-    let name_f = format!("name={name}");
-    let query_f = format!("query={query}");
-    let mut args = vec![
-        "api", "graphql", "-F", &owner_f, "-F", &name_f, "-f", &query_f,
-    ];
-    let after_f;
-    if let Some(cursor) = after {
-        after_f = format!("after={cursor}");
-        args.push("-f");
-        args.push(&after_f);
-    }
-    let json = run_gh(path, &args)?;
-    parse_prs_graphql(&json)
+    let (json, failure) = run_gh_partial(path, &graphql_args(&query, &after_var(after)))?;
+    parse_prs_response(&json, failure)
+}
+
+/// 清單查詢失敗但 `data` 完整時照樣採用：CI 欄位讀不到（例如 token 沒有
+/// check 權限）不該讓整份 PR 清單消失。解析不出來才回原本的錯誤。
+fn parse_prs_response(
+    json: &str,
+    failure: Option<String>,
+) -> Result<GhPage<GhPullRequest>, String> {
+    parse_prs_graphql(json).map_err(|e| failure.unwrap_or(e))
 }
 
 fn parse_prs_graphql(json: &str) -> Result<GhPage<GhPullRequest>, String> {
@@ -546,6 +550,8 @@ struct GqlPrNode {
     closing_issues_references: GqlConnection<GhRelatedIssue>,
     #[serde(flatten)]
     diff_stat: DiffStat,
+    #[serde(default)]
+    commits: GqlConnection<GqlHeadCommit>,
 }
 
 impl GqlPrNode {
@@ -580,6 +586,7 @@ impl GqlPrNode {
             updated_at: self.updated_at.unwrap_or_default(),
             linked_issues: self.closing_issues_references.nodes,
             diff_stat: self.diff_stat,
+            ci: rollup_state(&self.commits),
         }
     }
 }
@@ -724,6 +731,8 @@ pub struct GhTimelinePage {
     /// review 回應摘要，每頁都算（Issue 與沒有 thread 的 PR 是 `{0, 0}`），
     /// 與 `ci_checks` 同一個約定：呼叫端只在首頁採用。
     pub review_summary: ReviewSummary,
+    /// 同一個請求順便查的其他 PR 的 CI rollup（見 `build_timeline_query`）。
+    pub ci_rows: Vec<(u64, Option<CheckState>)>,
 }
 
 /// PR preview 的「review：X / done：Y」。
@@ -754,6 +763,18 @@ const THREADS_PAGE_SIZE: usize = 100;
 /// 的總留言數，回覆數 = `totalCount - 1`。
 const REVIEW_THREADS_SELECTION: &str = r#"pageInfo { hasNextPage endCursor }
     nodes { isResolved comments(first:100) { totalCount nodes { id state author { login } } } }"#;
+
+/// 列表上色用的 head commit CI rollup，PR 清單與順便更新的 alias 共用。
+const ROLLUP_STATE_FRAGMENT: &str =
+    "commits(last:1) { nodes { commit { statusCheckRollup { state } } } }";
+
+/// 每個 PR 一個 `p{n}` alias，併進同一個 `repository` 區塊。
+fn pr_aliases(numbers: &[u64], fragment: &str) -> String {
+    numbers
+        .iter()
+        .map(|n| format!("p{n}: pullRequest(number:{n}) {{ number {fragment} }}\n"))
+        .collect()
+}
 
 /// 每筆 context 要取的欄位，首頁與續頁查詢共用，不會漂移。
 const CHECK_CONTEXT_NODES: &str = r#"__typename
@@ -822,7 +843,10 @@ fn build_review_threads_query() -> String {
 /// CI（`commits(last:1)`）只有首頁要：`first_page` 為假時省略，載入更多不必
 /// 每次重抓一遍最多 100 筆 check。分岔一樣綁在 `PullRequest` arm 裡，不會
 /// 產生「Issue 帶 CI」這種會被整個退回的組合。
-fn build_timeline_query(kind: GhItemKind, first_page: bool) -> String {
+///
+/// `ci_rows` 是順便更新列表顏色的 PR 編號，各以一個 alias 併進同一個請求。
+fn build_timeline_query(kind: GhItemKind, first_page: bool, ci_rows: &[u64]) -> String {
+    let aliases = pr_aliases(ci_rows, ROLLUP_STATE_FRAGMENT);
     let (item_field, item_types, pr_only_fields, pr_fragments) = match kind {
         GhItemKind::Issue => ("issue", "ISSUE_COMMENT", String::new(), ""),
         GhItemKind::PullRequest => (
@@ -870,6 +894,7 @@ fn build_timeline_query(kind: GhItemKind, first_page: bool) -> String {
                         }}
                     }}
                 }}
+                {aliases}
             }}
         }}"#
     )
@@ -880,39 +905,26 @@ pub fn get_timeline(
     number: u64,
     kind: GhItemKind,
     after: Option<&str>,
+    ci_rows: &[u64],
 ) -> Result<GhTimelinePage, String> {
-    let (owner, name) = fetch_repo_name_with_owner(path)?;
-    let query = build_timeline_query(kind, after.is_none());
-    let owner_f = format!("owner={owner}");
-    let name_f = format!("name={name}");
-    let number_f = format!("number={number}");
-    let query_f = format!("query={query}");
-    let mut args = vec![
-        "api", "graphql", "-F", &owner_f, "-F", &name_f, "-F", &number_f, "-f", &query_f,
-    ];
-    let after_f;
-    if let Some(cursor) = after {
-        after_f = format!("after={cursor}");
-        args.push("-f");
-        args.push(&after_f);
-    }
-    let json = run_gh(path, &args)?;
-    // 續頁的 owner／name／oid／after 一律 `-f`：`-F` 會把純數字轉成整數，oid 有可能
-    // 全是數字。唯獨 threads 的 `$number:Int!` 需要整數，那個變數用 `-F`。
+    let query = build_timeline_query(kind, after.is_none(), ci_rows);
+    let mut vars = after_var(after);
+    vars.push(GqlVar::Int("number", number));
+    let json = run_graphql(path, &query, &vars)?;
     parse_timeline_graphql(&json, kind, |target, cursor| {
-        let (query, flag, var) = match target {
-            Target::Contexts { oid } => (build_contexts_query(), "-f", format!("oid={oid}")),
-            Target::ReviewThreads => (build_review_threads_query(), "-F", number_f.clone()),
-        };
-        let query_f = format!("query={query}");
-        let cursor_f = format!("after={cursor}");
-        run_gh(
-            path,
-            &[
-                "api", "graphql", "-f", &owner_f, "-f", &name_f, flag, &var, "-f", &cursor_f, "-f",
-                &query_f,
-            ],
-        )
+        let after = GqlVar::Str("after", cursor);
+        match target {
+            Target::Contexts { oid } => run_graphql(
+                path,
+                &build_contexts_query(),
+                &[GqlVar::Str("oid", oid), after],
+            ),
+            Target::ReviewThreads => run_graphql(
+                path,
+                &build_review_threads_query(),
+                &[GqlVar::Int("number", number), after],
+            ),
+        }
     })
 }
 
@@ -932,9 +944,10 @@ fn parse_timeline_graphql(
     mut fetch_more: impl FnMut(Target<'_>, &str) -> Result<String, String>,
 ) -> Result<GhTimelinePage, String> {
     let resp: GqlTimelineResp = parse_json(json)?;
+    let repo = resp.data.repository;
     let container = match kind {
-        GhItemKind::Issue => resp.data.repository.issue,
-        GhItemKind::PullRequest => resp.data.repository.pull_request,
+        GhItemKind::Issue => repo.issue,
+        GhItemKind::PullRequest => repo.pull_request,
     };
     let Some(container) = container else {
         return Ok(GhTimelinePage::default());
@@ -966,6 +979,12 @@ fn parse_timeline_graphql(
         mergeable: container.mergeable.as_deref().and_then(Mergeable::from_api),
         ci_checks,
         review_summary,
+        ci_rows: repo
+            .rows
+            .into_values()
+            .flatten()
+            .map(|row| (row.number, rollup_state(&row.commits)))
+            .collect(),
     })
 }
 
@@ -1006,6 +1025,9 @@ struct GqlTimelineRepo {
     issue: Option<GqlTimelineContainer>,
     #[serde(default)]
     pull_request: Option<GqlTimelineContainer>,
+    /// `p{n}` alias 的列，查不到的 PR 是 null。
+    #[serde(flatten)]
+    rows: FxHashMap<String, Option<GqlCiPr>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1169,6 +1191,9 @@ struct GqlHeadCommitInner {
 }
 #[derive(Deserialize)]
 struct GqlRollupContexts {
+    /// 只有 `ROLLUP_STATE_FRAGMENT` 查這個欄位。
+    #[serde(default)]
+    state: String,
     /// 首頁與續頁共用：contexts 是分頁的 connection，`nodes` 是含重複的原始筆數。
     #[serde(default)]
     contexts: GqlConnection<GqlCheckContext>,
@@ -1179,6 +1204,13 @@ struct GqlContextsRepo {
     /// oid 不存在（或不是 Commit）時是 null；續頁沒查 `oid`，會是 `""`。
     #[serde(default)]
     object: Option<GqlHeadCommitInner>,
+}
+
+/// head commit 的 rollup 狀態。GitHub 在有任何 check 失敗時就回 `FAILURE`，
+/// 即使其他 check 還在跑。
+fn rollup_state(commits: &GqlConnection<GqlHeadCommit>) -> Option<CheckState> {
+    let rollup = commits.nodes.first()?.commit.status_check_rollup.as_ref()?;
+    status_context_state(&rollup.state)
 }
 
 /// 首頁 contexts 加上追頁，回傳 head commit 全部的原始 context。
@@ -1556,14 +1588,10 @@ pub fn load_ci(path: &Path, cache: &[CiEntry], observing: &[u64]) -> Result<Vec<
 }
 
 /// 每批查詢最多幾個 PR（alias 數量與回應大小的折衷）。
-const CI_BATCH_SIZE: usize = 20;
+pub const CI_BATCH_SIZE: usize = 20;
 
 fn build_ci_query(numbers: &[u64]) -> String {
-    let fragment = head_commit_ci_fragment();
-    let aliases: String = numbers
-        .iter()
-        .map(|n| format!("p{n}: pullRequest(number:{n}) {{ number {fragment} }}\n"))
-        .collect();
+    let aliases = pr_aliases(numbers, &head_commit_ci_fragment());
     format!(
         r#"query($owner:String!,$name:String!){{
             repository(owner:$owner,name:$name){{ {aliases} }}
@@ -1607,31 +1635,17 @@ fn parse_ci_graphql(
 
 /// 抓指定 PR 的 head commit CI，每批最多 [`CI_BATCH_SIZE`] 個。
 pub fn fetch_pr_ci(path: &Path, numbers: &[u64]) -> Result<Vec<CiChecks>, String> {
-    let (owner, name) = fetch_repo_name_with_owner(path)?;
-    let owner_f = format!("owner={owner}");
-    let name_f = format!("name={name}");
     let mut all = Vec::new();
     for batch in numbers.chunks(CI_BATCH_SIZE) {
-        let query_f = format!("query={}", build_ci_query(batch));
-        let json = run_gh(
-            path,
-            &[
-                "api", "graphql", "-f", &owner_f, "-f", &name_f, "-f", &query_f,
-            ],
-        )?;
+        let json = run_graphql(path, &build_ci_query(batch), &[])?;
         all.extend(parse_ci_graphql(&json, |target, cursor| {
             let Target::Contexts { oid } = target else {
                 return Err(t!("github.error.commit_not_found", oid = "").into_owned());
             };
-            let oid_f = format!("oid={oid}");
-            let cursor_f = format!("after={cursor}");
-            let query_f = format!("query={}", build_contexts_query());
-            run_gh(
+            run_graphql(
                 path,
-                &[
-                    "api", "graphql", "-f", &owner_f, "-f", &name_f, "-f", &oid_f, "-f", &cursor_f,
-                    "-f", &query_f,
-                ],
+                &build_contexts_query(),
+                &[GqlVar::Str("oid", oid), GqlVar::Str("after", cursor)],
             )
         })?);
     }
@@ -1946,12 +1960,7 @@ fn parse_branches_graphql(json: &str) -> Result<GqlBranchesRepo, String> {
         .repository)
 }
 
-fn fetch_branch_page(
-    path: &Path,
-    owner: &str,
-    name: &str,
-    after: Option<&str>,
-) -> Result<GqlBranchesRepo, String> {
+fn fetch_branch_page(path: &Path, after: Option<&str>) -> Result<GqlBranchesRepo, String> {
     let query = r#"query($owner:String!,$name:String!,$after:String){
             repository(owner:$owner,name:$name){
                 url
@@ -1966,21 +1975,7 @@ fn fetch_branch_page(
                 }
             }
         }"#;
-    // 一律 `-f`（純字串）：`-F` 會把 `123`／`true`／`null` 轉成非字串型別，
-    // repo 叫這種名字時 `String!` 變數會被 GitHub 拒絕。
-    let owner_f = format!("owner={owner}");
-    let name_f = format!("name={name}");
-    let query_f = format!("query={query}");
-    let mut args = vec![
-        "api", "graphql", "-f", &owner_f, "-f", &name_f, "-f", &query_f,
-    ];
-    let after_f;
-    if let Some(cursor) = after {
-        after_f = format!("after={cursor}");
-        args.push("-f");
-        args.push(&after_f);
-    }
-    parse_branches_graphql(&run_gh(path, &args)?)
+    parse_branches_graphql(&run_graphql(path, query, &after_var(after))?)
 }
 
 /// 過濾（排除 default、有 OPEN PR、target 不是 commit）、依 committedDate 新到舊排序後
@@ -2034,12 +2029,11 @@ fn local_date(rfc3339: &str) -> String {
 /// 清單與「有沒有 OPEN PR」都以 GitHub 為準；行數是本機 `git diff`，本機沒有的
 /// commit（沒 fetch 到）`diff_stat` 為 `None`。
 pub fn list_unpr_branches(path: &Path) -> Result<(Vec<GhBranch>, bool), String> {
-    let (owner, name) = fetch_repo_name_with_owner(path)?;
     let GqlBranchesRepo {
         url,
         default_branch_ref,
         refs,
-    } = fetch_branch_page(path, &owner, &name, None)?;
+    } = fetch_branch_page(path, None)?;
     // 沒有 default branch 就不必白翻後面的頁
     let (default, default_oid) = default_branch_ref
         .and_then(|d| Some((d.name, d.target?.oid)))
@@ -2048,7 +2042,7 @@ pub fn list_unpr_branches(path: &Path) -> Result<(Vec<GhBranch>, bool), String> 
     let mut next = refs.page_info.next_cursor();
     for _ in 1..BRANCH_PAGE_LIMIT {
         let Some(cursor) = next else { break };
-        let page = fetch_branch_page(path, &owner, &name, Some(&cursor))?.refs;
+        let page = fetch_branch_page(path, Some(&cursor))?.refs;
         nodes.extend(page.nodes);
         next = page.page_info.next_cursor();
     }
@@ -2125,23 +2119,48 @@ fn branch_line_stats(
     Ok(stats)
 }
 
-pub fn merge_pr(path: &Path, number: u64, method: &str) -> Result<(), String> {
-    run_gh(path, &["pr", "merge", &number.to_string(), method])?;
+/// 以 PR url 指定目標，跟 [`delete_remote_branch`] 保證是同一個 repo——只給編號
+/// 的話由 gh 當下解析 repo，期間 `gh repo set-default` 就會 merge 到別處。
+pub fn merge_pr(path: &Path, url: &str, method: &str) -> Result<(), String> {
+    // 空字串交給 `gh pr merge` 會變成「merge 目前分支的 PR」，先擋掉
+    parse_pr_url(url)?;
+    run_gh(path, &["pr", "merge", url, method])?;
     Ok(())
 }
 
-/// 只刪遠端的 head branch，不動本地。owner/repo 走 `fetch_repo_name_with_owner`
-/// 而非 gh 的 `{owner}/{repo}` placeholder——列表也是走這個函式解析 repo，
-/// 兩套機制解析同一件事就有機會給出不同答案（快取在 process 生命週期內不失效，
-/// 期間若有人 `gh repo set-default`，就會列出 A repo 的 PR、卻刪到 B repo 的分支）。
-pub fn delete_remote_branch(path: &Path, head_ref: &str) -> Result<(), String> {
-    let (owner, name) = fetch_repo_name_with_owner(path)?;
-    let endpoint = ref_delete_endpoint(&owner, &name, head_ref);
-    match run_gh(path, &["api", "-X", "DELETE", &endpoint]) {
+/// 只刪遠端的 head branch，不動本地。repo 取自 PR 自己的 url。
+pub fn delete_remote_branch(path: &Path, pr_url: &str, head_ref: &str) -> Result<(), String> {
+    let repo = parse_pr_url(pr_url)?;
+    let endpoint = ref_delete_endpoint(repo.owner, repo.name, head_ref);
+    match run_gh(
+        path,
+        &["api", "--hostname", repo.host, "-X", "DELETE", &endpoint],
+    ) {
         // repo 開了 auto-delete head branches 時 merge 當下遠端就沒了，不是失敗
         Err(e) if is_ref_missing_error(&e) => Ok(()),
         other => other.map(|_| ()),
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PrRepo<'a> {
+    host: &'a str,
+    owner: &'a str,
+    name: &'a str,
+}
+
+/// `https://<host>/<owner>/<name>/pull/<number>` → repo。
+fn parse_pr_url(url: &str) -> Result<PrRepo<'_>, String> {
+    let parse = || {
+        let (_, rest) = url.split_once("://")?;
+        let (repo, number) = rest.rsplit_once("/pull/")?;
+        number.parse::<u64>().ok()?;
+        let mut parts = repo.split('/');
+        let (host, owner, name) = (parts.next()?, parts.next()?, parts.next()?);
+        let complete = parts.next().is_none() && [host, owner, name].iter().all(|p| !p.is_empty());
+        complete.then_some(PrRepo { host, owner, name })
+    };
+    parse().ok_or_else(|| t!("github.error.bad_pr_url", url = url).into_owned())
 }
 
 fn ref_delete_endpoint(owner: &str, name: &str, head_ref: &str) -> String {
@@ -2599,7 +2618,7 @@ mod tests {
     #[test]
     fn timeline_query_omits_pr_only_pieces_for_issues() {
         for first_page in [true, false] {
-            let q = build_timeline_query(GhItemKind::Issue, first_page);
+            let q = build_timeline_query(GhItemKind::Issue, first_page, &[]);
             assert!(q.contains("issue(number:$number)"));
             assert!(!q.contains("PullRequestCommit"));
             assert!(!q.contains("PULL_REQUEST_COMMIT"));
@@ -2610,7 +2629,7 @@ mod tests {
             assert!(!q.contains("commits(last:1)"));
         }
 
-        let q = build_timeline_query(GhItemKind::PullRequest, true);
+        let q = build_timeline_query(GhItemKind::PullRequest, true, &[]);
         assert!(q.contains("pullRequest(number:$number)"));
         assert!(q.contains("PullRequestCommit"));
         assert!(q.contains("PULL_REQUEST_COMMIT"));
@@ -2626,14 +2645,14 @@ mod tests {
     /// 每頁都要（resolved 回填靠它）。
     #[test]
     fn timeline_query_carries_ci_only_on_the_first_page() {
-        let first = build_timeline_query(GhItemKind::PullRequest, true);
+        let first = build_timeline_query(GhItemKind::PullRequest, true, &[]);
         assert!(first.contains("commit { oid statusCheckRollup"));
         assert!(first.contains(&format!("contexts(first:{CONTEXTS_PAGE_SIZE})")));
         assert!(first.contains(&head_commit_ci_fragment()));
         assert!(first.contains("app { slug }"));
         assert!(first.contains("databaseId event workflow { name }"));
 
-        let more = build_timeline_query(GhItemKind::PullRequest, false);
+        let more = build_timeline_query(GhItemKind::PullRequest, false, &[]);
         assert!(!more.contains("commits(last:1)"));
         assert!(!more.contains("contexts("));
         assert!(more.contains("reviewThreads"));
@@ -2649,7 +2668,9 @@ mod tests {
         assert!(q.contains("object(oid:$oid)"));
         assert!(q.contains("after:$after"));
         assert!(q.contains(CHECK_CONTEXT_NODES));
-        assert!(build_timeline_query(GhItemKind::PullRequest, true).contains(CHECK_CONTEXT_NODES));
+        assert!(
+            build_timeline_query(GhItemKind::PullRequest, true, &[]).contains(CHECK_CONTEXT_NODES)
+        );
     }
 
     /// resolved 回填每頁都要（載入更多的頁面也有自己的 review 留言），
@@ -2657,7 +2678,7 @@ mod tests {
     #[test]
     fn review_threads_query_shares_the_selection_with_every_pr_page() {
         for first_page in [true, false] {
-            let q = build_timeline_query(GhItemKind::PullRequest, first_page);
+            let q = build_timeline_query(GhItemKind::PullRequest, first_page, &[]);
             assert!(
                 q.contains(REVIEW_THREADS_SELECTION),
                 "first_page={first_page}"
@@ -2855,14 +2876,29 @@ mod tests {
     }
 
     #[test]
-    fn trailing_digits_or_all_keeps_only_trailing_number() {
-        assert_eq!(trailing_digits_or_all("issue/1234"), "1234");
-        assert_eq!(trailing_digits_or_all("issue/32"), "32");
-        assert_eq!(trailing_digits_or_all("issue54321"), "54321");
-        assert_eq!(trailing_digits_or_all("26111215"), "26111215");
-        assert_eq!(trailing_digits_or_all("afdfsdaf"), "afdfsdaf");
-        assert_eq!(trailing_digits_or_all("1234-fix"), "1234-fix");
-        assert_eq!(trailing_digits_or_all(""), "");
+    fn trailing_number_or_all_keeps_number_segments() {
+        for (branch, expected) in [
+            ("issue/1234", "1234"),
+            ("issue/32", "32"),
+            ("issue54321", "54321"),
+            ("26111215", "26111215"),
+            ("feature-v2", "v2"),
+            ("issue/3389-2", "3389-2"),
+            ("issue/3389_2", "3389_2"),
+            ("issue/3389-2-3", "3389-2-3"),
+            ("issue/3389-v2", "3389-v2"),
+            ("issue/3389v2", "3389v2"),
+            ("release-v1.2.3", "v1.2.3"),
+            ("feature2", "2"),
+            ("3389-fix-2", "2"),
+            ("3389--2", "2"),
+            ("修正v2", "2"),
+            ("afdfsdaf", "afdfsdaf"),
+            ("1234-fix", "1234-fix"),
+            ("", ""),
+        ] {
+            assert_eq!(trailing_number_or_all(branch), expected, "{branch}");
+        }
     }
 
     /// fork 的 `owner:` 前綴照留，只縮 branch 的部分。
@@ -4062,5 +4098,111 @@ mod tests {
         assert!(q.contains("p3: pullRequest(number:3)"));
         assert!(q.contains("p7: pullRequest(number:7)"));
         assert_eq!(q.matches(CHECK_CONTEXT_NODES).count(), 2);
+    }
+
+    fn pr_list_json(rollup: &str) -> String {
+        format!(
+            r#"{{"data":{{"repository":{{"pullRequests":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{{
+                "number":1,"title":"t","state":"OPEN","headRefName":"a","headRefOid":"b",
+                "baseRefName":"main","isDraft":false,"isCrossRepository":false,
+                "labels":{{"nodes":[]}},"closingIssuesReferences":{{"nodes":[]}},
+                "additions":0,"deletions":0,
+                "commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{rollup}}}}}]}}
+            }}]}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn pr_list_maps_rollup_state_to_ci() {
+        use CheckState::{Failed, Passed, Pending};
+        for (rollup, expected) in [
+            (r#"{"state":"SUCCESS"}"#, Some(Passed)),
+            (r#"{"state":"FAILURE"}"#, Some(Failed)),
+            (r#"{"state":"ERROR"}"#, Some(Failed)),
+            (r#"{"state":"PENDING"}"#, Some(Pending)),
+            (r#"{"state":"EXPECTED"}"#, Some(Pending)),
+            ("null", None),
+        ] {
+            let page = parse_prs_graphql(&pr_list_json(rollup)).unwrap();
+            assert_eq!(page.items[0].ci, expected, "{rollup}");
+        }
+    }
+
+    #[test]
+    fn failed_pr_list_query_keeps_complete_data() {
+        let err = || Some("gh failed".to_string());
+        let page = parse_prs_response(&pr_list_json("null"), err()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        for json in ["", r#"{"errors":[{"message":"x"}]}"#] {
+            assert!(matches!(parse_prs_response(json, err()), Err(e) if e == "gh failed"));
+        }
+    }
+
+    #[test]
+    fn timeline_query_adds_one_alias_per_ci_row() {
+        let without = build_timeline_query(GhItemKind::PullRequest, true, &[]);
+        assert!(!without.contains(": pullRequest("));
+        let with = build_timeline_query(GhItemKind::PullRequest, true, &[3, 7]);
+        assert!(with.contains("p3: pullRequest(number:3)"));
+        assert!(with.contains("p7: pullRequest(number:7)"));
+    }
+
+    #[test]
+    fn timeline_response_yields_ci_rows_apart_from_the_item() {
+        let json = r#"{"data":{"repository":{
+            "pullRequest":{"mergeable":"MERGEABLE","timelineItems":{"pageInfo":{"hasNextPage":false},"nodes":[]}},
+            "p3":{"number":3,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}},
+            "p9":null
+        }}}"#;
+        let page =
+            parse_timeline_graphql(json, GhItemKind::PullRequest, |_, _| unreachable!()).unwrap();
+        assert_eq!(page.ci_rows, vec![(3, Some(CheckState::Failed))]);
+        assert_eq!(page.mergeable, Some(Mergeable::Mergeable));
+    }
+
+    #[test]
+    fn graphql_args_expand_repo_placeholders_and_keep_strings_raw() {
+        let args = graphql_args("Q", &[GqlVar::Str("oid", "123"), GqlVar::Int("number", 7)]);
+        assert_eq!(
+            args,
+            [
+                "api",
+                "graphql",
+                "-F",
+                "owner={owner}",
+                "-F",
+                "name={repo}",
+                "-f",
+                "oid=123",
+                "-F",
+                "number=7",
+                "-f",
+                "query=Q",
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_pr_url_reads_host_owner_and_name() {
+        for host in ["github.com", "ghe.example.com"] {
+            let url = format!("https://{host}/o/r/pull/12");
+            assert_eq!(
+                parse_pr_url(&url),
+                Ok(PrRepo {
+                    host,
+                    owner: "o",
+                    name: "r"
+                })
+            );
+        }
+        for url in [
+            "",
+            "o/r/pull/1",
+            "https://github.com/o/r",
+            "https://github.com/o/pull/1",
+            "https://github.com/o/r/pull/x",
+        ] {
+            assert!(parse_pr_url(url).is_err(), "{url}");
+        }
     }
 }

@@ -367,6 +367,7 @@ fn help_blocks(
         b(vec![UserEvent::Refresh], t!("help.github.refresh")),
         b(vec![UserEvent::Fetch], t!("help.github.fetch")),
         b(vec![UserEvent::OpenRepoWeb], t!("help.github.open_repo_web")),
+        b(vec![UserEvent::ShellToggle], t!("help.github.open_shell")),
         b(vec![UserEvent::MergePr], t!("help.github.merge_pr_form_then_confirm")),
         b(vec![UserEvent::ToggleIssueState], t!("help.github.close_reopen_issue_or_pr")),
         b(vec![UserEvent::TogglePrDraft], t!("help.github.mark_pr_ready_back_to_draft")),

@@ -1,0 +1,8 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "zh-TW"
+reviews:
+  path_filters:
+    - "!tests/graph/**"
+  auto_review:
+    base_branches:
+      - "^dev$"

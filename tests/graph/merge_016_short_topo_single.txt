@@ -1,0 +1,14 @@
+●╮  Merge branch 'f'
+│●  Start f
+●┼╮  Merge branch 'e'
+││●  Start e
+●┼┼╮  Merge branch 'd'
+│││●  Start d
+●┴┴┼╮  Merge branch 'c'
+│╭─┼●  Merge branch 'master' into c
+││ │●  Start c
+●┼┬╯│  Merge branch 'a'
+││● │  Start a
+●┴┼╮│  Merge branch 'b'
+│ │●│  Start b
+●─┴┴╯  Initial commit
