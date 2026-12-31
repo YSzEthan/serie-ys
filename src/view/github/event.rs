@@ -549,6 +549,7 @@ impl<'a> GitHubView<'a> {
         }
         self.tx.send(AppEvent::OpenMergePrMethodPicker {
             number: pr.number,
+            url: pr.url.clone(),
             head_ref: pr.head_ref_name.clone(),
             head_ref_oid: pr.head_ref_oid.clone(),
             state: self.state_filter,

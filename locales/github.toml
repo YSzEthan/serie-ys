@@ -32,9 +32,9 @@ en-US = "gh command failed: %{detail}"
 zh-TW = "輸出不是有效的 UTF-8：%{detail}"
 en-US = "Output is not valid UTF-8: %{detail}"
 
-[github.error.unexpected_repo]
-zh-TW = "無法解析 nameWithOwner：%{value}"
-en-US = "Failed to parse nameWithOwner: %{value}"
+[github.error.bad_pr_url]
+zh-TW = "無法從 PR 網址判斷 repo：%{url}"
+en-US = "Cannot determine the repository from the PR URL: %{url}"
 
 [github.error.json_parse]
 zh-TW = "JSON 解析失敗：%{detail}"

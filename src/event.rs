@@ -157,6 +157,8 @@ pub enum AppEvent {
         number: u64,
         kind: crate::github::GhItemKind,
         after: Option<String>,
+        /// 同一個請求順便更新 CI 顏色的 PR 編號。
+        ci_rows: Vec<u64>,
     },
     GitHubTimelineLoaded {
         number: u64,
@@ -279,6 +281,8 @@ pub enum AppEvent {
     },
     OpenMergePrMethodPicker {
         number: u64,
+        /// merge 與刪遠端 branch 的目標 repo 都由它決定。
+        url: String,
         head_ref: String,
         /// PR head branch 目前指向的 commit id（GraphQL `headRefOid`），供
         /// `app::local_branch_delete_check` 判斷本地同名分支能不能直接強刪。
@@ -365,6 +369,7 @@ pub enum AppEvent {
     },
     MergePrRequested {
         number: u64,
+        url: String,
         state: crate::github::StateFilter,
         method: crate::github::MergeMethod,
         /// `Some((name, force_safe))` = 要刪本地的這條 branch；`force_safe`
